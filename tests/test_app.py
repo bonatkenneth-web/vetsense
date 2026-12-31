@@ -75,6 +75,28 @@ class WebAppTests(unittest.TestCase):
         self.assertIn("No visual findings or disease possibilities were generated", body)
         self.assertIn("No matching approved learning material", body)
 
+    def test_result_page_labels_adapter_output_as_possible_visual_pattern(self) -> None:
+        body = _page(case={
+            "observation_id": 7,
+            "analysis": {
+                "analysis_status": "completed",
+                "case_reference": "VS-7",
+                "message": "Possible visual findings are shown for review.",
+                "image_quality_status": "usable",
+                "possible_visual_findings": [{
+                    "label": "feather pattern",
+                    "confidence": 0.6,
+                    "uncertainty": "Not calibrated.",
+                }],
+                "limitations": ["Possible visual patterns are not diagnoses."],
+                "recommended_next_steps": ["Contact a registered veterinarian."],
+                "supporting_approved_knowledge": [],
+            },
+        })
+        self.assertIn("Possible visual pattern:", body)
+        self.assertIn("not a disease probability", body)
+        self.assertIn("Contact a registered veterinarian.", body)
+
     def test_database_schema_check_passes(self) -> None:
         check_database(self.database)
 

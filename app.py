@@ -28,7 +28,8 @@ def _page(message: str = "", case: dict[str, Any] | None = None) -> str:
     if case:
         analysis = case["analysis"]
         resources = ""
-        for item in analysis["supporting_veterinary_information"]:
+        knowledge = analysis.get("supporting_approved_knowledge", analysis.get("supporting_veterinary_information", []))
+        for item in knowledge:
             title = html.escape(str(item.get("title") or "Approved learning resource"))
             detail = html.escape(str(item.get("summary") or item.get("body") or ""))
             source_html = ""
@@ -46,12 +47,43 @@ def _page(message: str = "", case: dict[str, Any] | None = None) -> str:
             resources += f"<article><h3>{title}</h3><p>{detail}</p>{sources}</article>"
         if not resources:
             resources = "<p>No matching approved learning material was found for these details.</p>"
+        findings = ""
+        for item in analysis.get("possible_visual_findings", []):
+            label = html.escape(str(item.get("label") or "Possible visual pattern"))
+            score = item.get("confidence")
+            score_text = (
+                f"<p>Model score: {html.escape(str(score))} "
+                "(not a disease probability; not clinically calibrated).</p>"
+                if score is not None else "<p>Model confidence is unavailable.</p>"
+            )
+            uncertainty = html.escape(str(item.get("uncertainty") or analysis.get("uncertainty") or "Uncertain"))
+            findings += f"<li><strong>Possible visual pattern:</strong> {label}{score_text}<p>{uncertainty}</p></li>"
+        if findings:
+            findings_html = f"<h3>Possible visual findings</h3><ul>{findings}</ul>"
+        else:
+            findings_html = "<p><strong>No visual findings or disease possibilities were generated.</strong></p>"
+        quality = html.escape(str(analysis.get("image_quality_status") or "uncertain"))
+        uncertainty_text = html.escape(str(analysis.get("uncertainty") or ""))
+        model_identity = ""
+        if analysis.get("model_name"):
+            model_identity = html.escape(str(analysis["model_name"]))
+            if analysis.get("model_version"):
+                model_identity += " " + html.escape(str(analysis["model_version"]))
+            model_identity = f"<p>Model: {model_identity}</p>"
+        limitations = "".join(f"<li>{html.escape(str(item))}</li>" for item in analysis.get("limitations", []))
+        next_steps = "".join(f"<li>{html.escape(str(item))}</li>" for item in analysis.get("recommended_next_steps", []))
+        model_title = "Image analysis unavailable" if analysis.get("analysis_status") != "completed" else "Model output for review"
         result = f"""
         <section class="result" aria-labelledby="result-title">
-          <p class="case-id">Case reference: {case['observation_id']}</p>
-          <h2 id="result-title">Image analysis unavailable</h2>
+          <p class="case-id">Case reference: {html.escape(str(analysis.get('case_reference') or case['observation_id']))}</p>
+          <h2 id="result-title">{model_title}</h2>
           <p>{html.escape(analysis['message'])}</p>
-          <p><strong>No visual findings or disease possibilities were generated.</strong></p>
+          {model_identity}
+          <p>Image quality status: {quality}. This check does not assess blur, lighting, or whether the relevant area is visible.</p>
+          {findings_html}
+          {f'<p>Uncertainty: {uncertainty_text}</p>' if uncertainty_text else ''}
+          {f'<h3>Limitations</h3><ul>{limitations}</ul>' if limitations else ''}
+          {f'<h3>Recommended next steps</h3><ul>{next_steps}</ul>' if next_steps else ''}
           <h3>Approved learning resources that may be relevant</h3>
           <p>These resources are educational and do not diagnose the animal.</p>
           {resources}
@@ -153,7 +185,11 @@ def parse_multipart_form(content_type: str, raw: bytes) -> tuple[dict[str, str],
     return fields, image_data
 
 
-def make_handler(database: Path, upload_directory: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    database: Path,
+    upload_directory: Path,
+    model_adapter: Any | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class VetSenseHandler(BaseHTTPRequestHandler):
         server_version = "VetSenseLocal/1.0"
 
@@ -208,6 +244,7 @@ def make_handler(database: Path, upload_directory: Path) -> type[BaseHTTPRequest
                     fields.get("affected_duration", ""),
                     consent_to_process=fields.get("consent_to_process") == "yes",
                     consent_to_retain=fields.get("consent_to_retain") == "yes",
+                    model_adapter=model_adapter,
                 )
             except (CaseError, ValueError) as error:
                 self._respond(400, _page(str(error)))
@@ -230,7 +267,10 @@ def check_database(database: Path) -> None:
         raise FileNotFoundError(f"Database not found: {database}. Run python3 migrate.py first.")
     with sqlite3.connect(database) as connection:
         columns = {row[1] for row in connection.execute("PRAGMA table_info(image_observations)")}
-    required = {"visible_symptoms", "affected_duration", "analysis_status", "analysis_result_json"}
+    required = {
+        "visible_symptoms", "affected_duration", "image_quality_status",
+        "model_name", "model_version", "analysis_status", "analysis_result_json",
+    }
     if not required.issubset(columns):
         raise RuntimeError("Case fields are missing. Run python3 migrate.py before starting the app.")
 

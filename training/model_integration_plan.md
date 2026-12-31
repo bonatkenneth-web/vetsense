@@ -1,7 +1,9 @@
-# Future poultry vision integration plan
+# Poultry vision integration status
 
-This is an integration plan only. VetSense has no connected vision model and
-does not produce image findings or disease assessments today.
+Phase 4 now provides the modular integration boundary described in
+../docs/VetSense_Phase4_AI_Knowledge_Integration.md. VetSense still has no
+connected vision model and does not produce image findings or disease
+assessments in its local app today.
 
 ## Case flow
 

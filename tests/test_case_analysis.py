@@ -10,6 +10,8 @@ from case_analysis import (
     submit_case,
     validate_analysis_result,
 )
+from analysis_service import analyze_case
+from image_quality import assess_image_quality
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,26 @@ SAMPLE_JPEG = (
     b"\xff\xd8\xff\xc0\x00\x11\x08\x00\x01\x00\x01\x03\x01\x11\x00\x02\x11\x01\x03\x11\x01"
     b"\xff\xda\x00\x0c\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00\x00\xff\xd9"
 )
+
+
+def large_jpeg() -> bytes:
+    data = bytearray(SAMPLE_JPEG)
+    data[7:9] = (512).to_bytes(2, "big")
+    data[9:11] = (512).to_bytes(2, "big")
+    return bytes(data)
+
+
+class FakeVisionAdapter:
+    model_name = "PLACEHOLDER vision adapter"
+    model_version = "test-1"
+
+    def __init__(self, output):
+        self.output = output
+        self.calls = 0
+
+    def analyze(self, image_path, species, poultry_type):
+        self.calls += 1
+        return self.output
 
 
 class CaseAnalysisTests(unittest.TestCase):
@@ -78,7 +100,7 @@ class CaseAnalysisTests(unittest.TestCase):
         with sqlite3.connect(self.database) as connection:
             row = connection.execute(
                 "SELECT animal_group, bird_type, visible_symptoms, affected_duration, "
-                "image_storage_key, analysis_status, analysis_result_json "
+                "image_storage_key, analysis_status, analysis_result_json, image_quality_status "
                 "FROM image_observations WHERE observation_id = ?",
                 (case["observation_id"],),
             ).fetchone()
@@ -90,6 +112,9 @@ class CaseAnalysisTests(unittest.TestCase):
         self.assertTrue((self.upload_directory / row[4]).is_file())
         self.assertEqual(row[5], "analysis_unavailable")
         self.assertEqual(json.loads(row[6])["diagnosis_status"], "not_confirmed")
+        self.assertEqual(row[7], "retake_needed")
+        self.assertEqual(case["analysis"]["case_reference"], f"VS-{case['observation_id']}")
+        self.assertIn("source_references", case["analysis"])
         self.assertEqual(linked, [(self.approved_id,)])
 
     def test_retrieval_uses_approved_knowledge_and_keeps_sources(self) -> None:
@@ -104,6 +129,128 @@ class CaseAnalysisTests(unittest.TestCase):
         self.assertIsNone(result["possible_diseases"])
         self.assertIsNone(result["confidence_score"])
         self.assertEqual(result["urgency_level"], "not_assessed")
+        self.assertIn("possible_visual_findings", result)
+        self.assertIn("image_quality_status", result)
+
+    def test_low_detail_image_is_rejected_before_model_inference(self) -> None:
+        path = self.root / "small.jpg"
+        path.write_bytes(SAMPLE_JPEG)
+        adapter = FakeVisionAdapter({"findings": [{"label": "PLACEHOLDER", "confidence": 0.9}]})
+        result = analyze_case(
+            case_reference="VS-test",
+            species="Chicken",
+            poultry_type="Broiler",
+            image_path=path,
+            knowledge=[],
+            model_adapter=adapter,
+        )
+        self.assertEqual(result["image_quality_status"], "retake_needed")
+        self.assertEqual(adapter.calls, 0)
+        self.assertEqual(result["possible_visual_findings"], [])
+
+    def test_model_findings_are_possible_visual_patterns_with_uncertainty_and_sources(self) -> None:
+        path = self.root / "large.jpg"
+        path.write_bytes(large_jpeg())
+        guidance = "PLACEHOLDER: ask a veterinarian to assess this observation."
+        knowledge = [{
+            "content_id": 9,
+            "content_code": "PLACEHOLDER-9",
+            "seek_vet_guidance": guidance,
+            "sources": [{"title": "PLACEHOLDER source", "url": "https://example.invalid/source"}],
+        }]
+        adapter = FakeVisionAdapter({
+            "findings": [{"label": "feather appearance pattern", "confidence": 0.72}],
+            "uncertainty": "PLACEHOLDER uncertainty",
+        })
+        result = analyze_case(
+            case_reference="VS-test",
+            species="Chicken",
+            poultry_type="Broiler",
+            image_path=path,
+            knowledge=knowledge,
+            model_adapter=adapter,
+        )
+        self.assertEqual(result["analysis_status"], "completed")
+        self.assertEqual(result["possible_visual_findings"][0]["confidence"], 0.72)
+        self.assertEqual(result["prediction_confidence"][0]["score"], 0.72)
+        self.assertIn("not a disease probability", result["possible_visual_findings"][0]["confidence_semantics"])
+        self.assertEqual(result["source_references"][0]["title"], "PLACEHOLDER source")
+        self.assertIn(guidance, result["recommended_next_steps"])
+        self.assertEqual(result["diagnosis_status"], "not_confirmed")
+        self.assertIsNone(result["confidence_score"])
+
+    def test_unfamiliar_input_is_returned_as_uncertain_without_findings(self) -> None:
+        path = self.root / "large.jpg"
+        path.write_bytes(large_jpeg())
+        adapter = FakeVisionAdapter({
+            "supported_input": False,
+            "uncertainty": "Outside supported scope.",
+            "findings": [{"label": "should be ignored", "confidence": 1.0}],
+        })
+        result = analyze_case(
+            case_reference="VS-test",
+            species="Chicken",
+            poultry_type="Broiler",
+            image_path=path,
+            knowledge=[],
+            model_adapter=adapter,
+        )
+        self.assertEqual(result["analysis_status"], "analysis_unavailable")
+        self.assertEqual(result["possible_visual_findings"], [])
+        self.assertEqual(result["uncertainty"], "Outside supported scope.")
+
+    def test_model_adapter_failure_keeps_case_analysis_unavailable(self) -> None:
+        path = self.root / "large.jpg"
+        path.write_bytes(large_jpeg())
+
+        class BrokenAdapter:
+            model_name = "PLACEHOLDER broken"
+            model_version = "test"
+
+            def analyze(self, image_path, species, poultry_type):
+                raise RuntimeError("PLACEHOLDER failure")
+
+        result = analyze_case(
+            case_reference="VS-test",
+            species="Chicken",
+            poultry_type="Broiler",
+            image_path=path,
+            knowledge=[],
+            model_adapter=BrokenAdapter(),
+        )
+        self.assertEqual(result["analysis_status"], "analysis_unavailable")
+        self.assertEqual(result["possible_visual_findings"], [])
+        self.assertEqual(result["model_name"], "PLACEHOLDER broken")
+
+    def test_optional_adapter_metadata_and_result_are_persisted(self) -> None:
+        adapter = FakeVisionAdapter({"findings": [{"label": "feather appearance pattern", "confidence": 0.6}]})
+        case = submit_case(
+            self.database,
+            self.upload_directory,
+            large_jpeg(),
+            "Layer",
+            "PLACEHOLDER observation",
+            "PLACEHOLDER duration",
+            consent_to_process=True,
+            consent_to_retain=True,
+            model_adapter=adapter,
+        )
+        with sqlite3.connect(self.database) as connection:
+            row = connection.execute(
+                "SELECT image_quality_status, model_name, model_version, analysis_status "
+                "FROM image_observations WHERE observation_id = ?",
+                (case["observation_id"],),
+            ).fetchone()
+        self.assertEqual(row, ("usable", adapter.model_name, adapter.model_version, "completed"))
+        self.assertEqual(case["analysis"]["case_reference"], f"VS-{case['observation_id']}")
+        self.assertEqual(adapter.calls, 1)
+
+    def test_quality_assessment_does_not_claim_to_measure_blur_or_lighting(self) -> None:
+        path = self.root / "large.jpg"
+        path.write_bytes(large_jpeg())
+        report = assess_image_quality(path)
+        self.assertEqual(report["status"], "usable")
+        self.assertTrue(any("Blur" in item for item in report["limitations"]))
 
     def test_unverified_diagnosis_cannot_be_marked_confirmed(self) -> None:
         for status in ("confirmed", "veterinarian_confirmed"):
