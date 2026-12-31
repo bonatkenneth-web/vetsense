@@ -1,0 +1,53 @@
+{
+  "dataset_id": "mendeley_poultry_droppings_v1",
+  "dataset_name": "Poultry Birds Poo Imagery Dataset for Health Status Prediction: A Case of South-West Nigeria",
+  "dataset_url": "https://data.mendeley.com/datasets/8pnbzpt2k9/1",
+  "modality": "classification (repository metadata; local files not inspected)",
+  "image_type": "droppings",
+  "class_names": [
+    "healthy",
+    "non-healthy"
+  ],
+  "labels_are_diagnoses": false,
+  "licence": "CC BY 4.0 listed by Mendeley page",
+  "licence_status": "blocked_pending_file_and_group_audit",
+  "attribution": "Credit Segun Adebayo, Halleluyah Aworinde, Akinwale Akinwunmi, Olufemi Alabi, Adebamiji Ayandiji, and Aderonke Sakpere; include dataset link and licence; state changes",
+  "verification_status": "repository metadata only; image files and labels not independently checked",
+  "training_eligibility": "blocked_pending_file_and_group_audit",
+  "data_use_eligibility_class": "B",
+  "legal_review_required": true,
+  "rights_terms_url": "https://creativecommons.org/licenses/by/4.0/legalcode",
+  "rights_review_notes": "Mendeley lists CC BY 4.0, which grants broad reuse/adaptation and commercial permission subject to attribution and other terms. Confirm the dataset-specific notice and that uploader had rights for every image. CC BY does not expressly settle whether downstream model weights are Adapted Material; legal review required. Operational training remains blocked pending file, label, and group audit.",
+  "permissions_by_use": {
+    "access_permission_status": "permitted_with_conditions",
+    "internal_research_status": "permitted_with_conditions",
+    "ml_training_status": "permitted_with_conditions",
+    "validation_testing_status": "permitted_with_conditions",
+    "commercial_model_use_status": "permitted_with_conditions",
+    "original_material_redistribution_status": "permitted_with_conditions",
+    "trained_weights_distribution_status": "unclear"
+  },
+  "dataset_files_present": false,
+  "image_count_found": null,
+  "valid_image_count": null,
+  "eligible_image_count": null,
+  "class_distribution": {
+    "healthy": null,
+    "non-healthy": null
+  },
+  "class_imbalance_ratio": null,
+  "corrupt_files": null,
+  "duplicate_groups": null,
+  "missing_labels": null,
+  "licensing_issues": [],
+  "missing_annotations": null,
+  "verification_gaps": [
+    "Dataset files were not downloaded or inspected.",
+    "Per-image farm/animal/case group identifiers were not verified.",
+    "Image integrity, duplicates, class counts, and file-level labels remain unaudited.",
+    "Confirm dataset-specific license notices and retain required CC BY 4.0 attribution before reuse.",
+    "Healthy/non-healthy labels have not been validated and are not diagnoses."
+  ],
+  "grouping_status": "blocked until a trusted per-image group map is available",
+  "notes": "Repository reports 100x100 JPEGs and an Animal Scientist quality check. Per-image farm/animal/case IDs were not established; group-safe split is blocked. These source labels are not disease diagnoses."
+}

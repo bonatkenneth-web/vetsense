@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Database backups
+*.bak
+*.backup
+
+# Uploaded images and private data
+uploads/
+image_uploads/
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
