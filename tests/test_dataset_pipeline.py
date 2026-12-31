@@ -42,6 +42,12 @@ SOURCE = {
     "supported_modalities": "classification",
     "verification_status": "metadata_reviewed",
     "training_eligibility": "cleared",
+    "data_use_eligibility_class": "A",
+    "legal_review_required": "0",
+    "access_permission_status": "permitted",
+    "ml_training_status": "permitted",
+    "validation_testing_status": "permitted",
+    "commercial_model_use_status": "permitted",
     "notes": "PLACEHOLDER test source only",
 }
 
@@ -106,6 +112,17 @@ class DatasetPipelineTests(unittest.TestCase):
         with self.assertRaisesRegex(PipelineError, "not cleared for manifest generation"):
             generate_manifests(audit, groups, self.root / "blocked_manifests")
         self.assertFalse((self.root / "blocked_manifests").exists())
+
+    def test_manifest_requires_explicit_rights_even_if_registry_says_cleared(self) -> None:
+        source = dict(SOURCE, ml_training_status="unclear")
+        data = self.root / "dataset"
+        (data / "healthy").mkdir(parents=True)
+        for index in range(3):
+            (data / "healthy" / f"{index}.png").write_bytes(png_bytes(index))
+        audit = audit_dataset(data, source, "classification")
+        groups = self._group_map([(f"healthy/{index}.png", f"farm-{index}") for index in range(3)])
+        with self.assertRaisesRegex(PipelineError, "explicit access, ML training"):
+            generate_manifests(audit, groups, self.root / "blocked_rights")
 
     def test_classification_audit_checks_format_duplicates_labels_and_imbalance(self) -> None:
         data = self.root / "dataset"
@@ -197,6 +214,17 @@ class DatasetPipelineTests(unittest.TestCase):
         with (output / "train.csv").open(encoding="utf-8", newline="") as stream:
             reader = csv.DictReader(stream)
             self.assertIn("annotation_path", reader.fieldnames)
+
+    def test_detection_audit_reports_orphan_annotations(self) -> None:
+        source = dict(SOURCE, supported_modalities="detection", image_type="lesion_photograph", labels="visible feature")
+        images, labels = self.root / "images", self.root / "labels"
+        images.mkdir()
+        labels.mkdir()
+        (images / "case.jpg").write_bytes(jpeg_bytes())
+        (labels / "case.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        (labels / "orphan.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
+        audit = audit_dataset(images, source, "detection", labels)
+        self.assertEqual(audit["orphan_annotations"], ["orphan.txt"])
 
     def test_droppings_source_cannot_be_used_as_detection_data(self) -> None:
         data = self.root / "images"

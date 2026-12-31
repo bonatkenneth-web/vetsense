@@ -229,6 +229,7 @@ def audit_dataset(
     missing_labels: list[str] = []
     invalid_annotations: list[dict[str, str]] = []
     missing_annotations: list[str] = []
+    orphan_annotations: list[str] = []
     unsupported_files = [
         path.relative_to(dataset_root).as_posix()
         for path in dataset_root.rglob("*")
@@ -281,6 +282,14 @@ def audit_dataset(
                     for class_id in class_ids:
                         class_distribution[class_names[class_id]] += 1
         samples.append(sample)
+
+    if modality == "detection" and labels_root is not None:
+        expected = {Path(item["image_path"]).with_suffix(".txt").as_posix() for item in samples}
+        orphan_annotations = sorted(
+            path.relative_to(labels_root).as_posix()
+            for path in labels_root.rglob("*.txt")
+            if path.is_file() and path.relative_to(labels_root).as_posix() not in expected
+        )
 
     duplicates = [
         {"sha256": digest, "paths": paths}
@@ -343,6 +352,7 @@ def audit_dataset(
         "unsupported_files": sorted(unsupported_files),
         "missing_labels": missing_labels,
         "missing_annotations": missing_annotations,
+        "orphan_annotations": orphan_annotations,
         "invalid_annotations": invalid_annotations,
         "duplicate_groups": duplicates,
         "class_distribution": class_distribution,
@@ -495,6 +505,21 @@ def generate_manifests(
 ) -> dict[str, Any]:
     if audit.get("training_eligibility") != "cleared":
         raise PipelineError("Dataset is not cleared for manifest generation; complete and review its licence, label, and file audit first.")
+    permissions = audit.get("permissions_by_use", {})
+    required_rights = (
+        "access_permission_status", "ml_training_status", "validation_testing_status",
+        "commercial_model_use_status",
+    )
+    if any(permissions.get(field) not in {"permitted", "permitted_with_conditions"} for field in required_rights):
+        raise PipelineError("Dataset lacks explicit access, ML training, validation/testing, or commercial model-use permission.")
+    if audit.get("data_use_eligibility_class") in {"C", "D", "E"}:
+        raise PipelineError("Dataset eligibility class does not permit this training manifest.")
+    if audit.get("legal_review_required"):
+        raise PipelineError("Dataset requires legal review before manifest generation.")
+    if audit.get("modality") == "detection" and (
+        audit.get("missing_annotations") or audit.get("invalid_annotations") or audit.get("orphan_annotations")
+    ):
+        raise PipelineError("Detection annotations are incomplete or invalid; resolve image/annotation mismatches first.")
     if any(ratio <= 0 for ratio in ratios) or abs(sum(ratios) - 1.0) > 1e-9:
         raise PipelineError("Split ratios must all be positive and sum to 1.")
     group_map = _read_group_map(group_map_path)

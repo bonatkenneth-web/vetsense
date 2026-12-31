@@ -1,0 +1,9 @@
+{
+  "task": "object_detection",
+  "annotation_format": "yolo_txt",
+  "image_size": 640,
+  "seed": 42,
+  "class_names": ["visible_feature"],
+  "training_started": false,
+  "framework": "not_selected_pending_licence_review"
+}

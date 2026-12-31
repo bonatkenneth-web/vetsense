@@ -1,0 +1,12 @@
+{
+  "model": "mobilenet_v3_small",
+  "image_size": 224,
+  "batch_size": 16,
+  "epochs": 20,
+  "learning_rate": 0.001,
+  "seed": 42,
+  "num_workers": 0,
+  "class_labels": ["healthy", "non-healthy"],
+  "imbalance_strategy": "weighted_sampler",
+  "pretrained": true
+}
