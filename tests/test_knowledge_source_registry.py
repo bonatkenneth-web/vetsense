@@ -5,6 +5,7 @@ from pathlib import Path
 
 from migrate import migrate_database
 from register_knowledge_sources import read_registry, register_sources
+from legacy_db import create_legacy_database
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,10 +52,8 @@ class KnowledgeSourceRegistryTests(unittest.TestCase):
             self.assertEqual(woah[5], 1)
 
     def test_repeatable_migration_adds_source_metadata_and_preserves_review_rules(self) -> None:
-        legacy = ROOT / "db" / "vetsense_starter.db"
         target = Path(self.temp_dir.name) / "legacy-copy.db"
-        with sqlite3.connect(legacy) as source, sqlite3.connect(target) as destination:
-            source.backup(destination)
+        create_legacy_database(target)
         first_backup = migrate_database(target)
         with sqlite3.connect(target) as connection:
             source_fields = {row[1] for row in connection.execute("PRAGMA table_info(sources)")}

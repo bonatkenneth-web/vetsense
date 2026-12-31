@@ -2,9 +2,12 @@ import json
 import sqlite3
 import tempfile
 import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from case_analysis import (
+    CaseConflict,
     build_analysis_result,
     find_supporting_knowledge,
     submit_case,
@@ -116,6 +119,65 @@ class CaseAnalysisTests(unittest.TestCase):
         self.assertEqual(case["analysis"]["case_reference"], f"VS-{case['observation_id']}")
         self.assertIn("source_references", case["analysis"])
         self.assertEqual(linked, [(self.approved_id,)])
+
+    def test_repeated_client_case_id_returns_existing_case_without_duplicate_image(self) -> None:
+        client_case_id = str(uuid.uuid4())
+        arguments = (
+            self.database,
+            self.upload_directory,
+            SAMPLE_JPEG,
+            "Broiler",
+            "Feather appearance changed",
+            "about two days",
+        )
+        first = submit_case(*arguments, consent_to_process=True, consent_to_retain=True, client_case_id=client_case_id)
+        repeated = submit_case(*arguments, consent_to_process=True, consent_to_retain=True, client_case_id=client_case_id)
+        self.assertEqual(first["observation_id"], repeated["observation_id"])
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(repeated["duplicate"])
+        self.assertEqual(len(list(self.upload_directory.iterdir())), 1)
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM image_observations").fetchone()[0], 1)
+
+    def test_reusing_client_case_id_with_changed_payload_is_a_conflict(self) -> None:
+        client_case_id = str(uuid.uuid4())
+        submit_case(
+            self.database, self.upload_directory, SAMPLE_JPEG, "Broiler",
+            "Feather appearance changed", "about two days",
+            consent_to_process=True, consent_to_retain=True, client_case_id=client_case_id,
+        )
+        with self.assertRaises(CaseConflict):
+            submit_case(
+                self.database, self.upload_directory, SAMPLE_JPEG, "Broiler",
+                "Different symptoms under same ID", "about two days",
+                consent_to_process=True, consent_to_retain=True, client_case_id=client_case_id,
+            )
+        self.assertEqual(len(list(self.upload_directory.iterdir())), 1)
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM image_observations").fetchone()[0], 1)
+
+    def test_concurrent_duplicate_submissions_store_one_case_and_one_image(self) -> None:
+        client_case_id = str(uuid.uuid4())
+
+        def submit() -> dict:
+            return submit_case(
+                self.database,
+                self.upload_directory,
+                SAMPLE_JPEG,
+                "Broiler",
+                "Concurrent duplicate test",
+                "test duration",
+                consent_to_process=True,
+                consent_to_retain=True,
+                client_case_id=client_case_id,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            cases = list(executor.map(lambda _: submit(), range(2)))
+        self.assertEqual(cases[0]["observation_id"], cases[1]["observation_id"])
+        self.assertEqual(len(list(self.upload_directory.iterdir())), 1)
+        with sqlite3.connect(self.database) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM image_observations").fetchone()[0], 1)
 
     def test_retrieval_uses_approved_knowledge_and_keeps_sources(self) -> None:
         items = find_supporting_knowledge(self.database, "Broiler feather")

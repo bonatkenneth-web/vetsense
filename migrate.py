@@ -142,6 +142,8 @@ def migrate_database(database: Path = DEFAULT_DB) -> Path:
                     "CHECK(analysis_status IN ('pending','analysis_unavailable','completed'))"
                 ),
                 "analysis_result_json": "TEXT",
+                "client_case_id": "TEXT",
+                "sync_payload_sha256": "TEXT",
             }
             for name, definition in new_observation_columns.items():
                 if name not in observation_columns:

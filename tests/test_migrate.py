@@ -7,10 +7,7 @@ from unittest.mock import patch
 
 import migrate
 from migrate import check_database_integrity, migrate_database, restore_backup
-
-
-ROOT = Path(__file__).resolve().parents[1]
-STARTER = ROOT / "db" / "vetsense_starter.db"
+from legacy_db import create_legacy_database
 
 
 class MigrationAndRecoveryTests(unittest.TestCase):
@@ -18,8 +15,7 @@ class MigrationAndRecoveryTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.database = self.root / "working.db"
-        with sqlite3.connect(STARTER) as source, sqlite3.connect(self.database) as target:
-            source.backup(target)
+        create_legacy_database(self.database)
         with sqlite3.connect(self.database) as connection:
             connection.execute(
                 "INSERT INTO sources (title, organisation_or_author) VALUES (?, ?)",
@@ -45,18 +41,25 @@ class MigrationAndRecoveryTests(unittest.TestCase):
         with sqlite3.connect(first_backup) as connection:
             before_fields = {row[1] for row in connection.execute("PRAGMA table_info(sources)")}
             before_review_fields = {row[1] for row in connection.execute("PRAGMA table_info(reviews)")}
+            before_observation_fields = {row[1] for row in connection.execute("PRAGMA table_info(image_observations)")}
         with sqlite3.connect(self.database) as connection:
             after_fields = {row[1] for row in connection.execute("PRAGMA table_info(sources)")}
             after_review_fields = {row[1] for row in connection.execute("PRAGMA table_info(reviews)")}
+            after_observation_fields = {row[1] for row in connection.execute("PRAGMA table_info(image_observations)")}
             indexes = {row[1] for row in connection.execute("PRAGMA index_list(reviews)")}
+            observation_indexes = {row[1] for row in connection.execute("PRAGMA index_list(image_observations)")}
             source_count = connection.execute("SELECT count(*) FROM sources").fetchone()[0]
             content = connection.execute(
                 "SELECT title, status FROM content_items WHERE content_code='PLACEHOLDER-MIGRATION'"
             ).fetchone()
         self.assertNotIn("source_category", before_fields)
         self.assertNotIn("content_version", before_review_fields)
+        self.assertNotIn("client_case_id", before_observation_fields)
         self.assertIn("source_category", after_fields)
         self.assertIn("content_version", after_review_fields)
+        self.assertIn("client_case_id", after_observation_fields)
+        self.assertIn("sync_payload_sha256", after_observation_fields)
+        self.assertIn("idx_observation_client_case_id", observation_indexes)
         self.assertIn("idx_reviews_content_version_decision", indexes)
         self.assertEqual(source_count, 1)
         self.assertEqual(content, ("PLACEHOLDER migration item", "draft"))

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#17653c">
+  <title>VetSense is temporarily unavailable</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, sans-serif; color: #17231c; background: #f2f6f1; }
+    body { margin: 0; padding: 1rem; }
+    main { max-width: 38rem; margin: 10vh auto; padding: 1.25rem; background: white; border: 1px solid #d5dfd6; border-radius: 1rem; }
+    h1 { font-size: 1.7rem; }
+    p { line-height: 1.5; }
+    a { display: inline-block; margin-top: 1rem; padding: .8rem 1rem; border-radius: .55rem; color: white; background: #17653c; text-decoration: none; }
+    .local-case { border-top: 1px solid #d5dfd6; padding: .75rem 0; }
+    .local-case img { max-width: 100%; height: auto; }
+    form { margin-top: 1.25rem; padding: 1rem; border: 1px solid #d5dfd6; border-radius: .8rem; }
+    label { display: block; margin: .8rem 0 .35rem; font-weight: 650; }
+    input, select, textarea, button { width: 100%; padding: .7rem; border: 1px solid #87968b; border-radius: .5rem; font: inherit; }
+    textarea { min-height: 6rem; }
+    input[type="checkbox"] { width: auto; }
+    button { margin-top: .8rem; color: white; background: #17653c; }
+  </style>
+  <script src="/local-cases.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>VetSense is temporarily unavailable</h1>
+    <p>The app could not reach its local server. You can create a case and save it in this browser. It will remain queued until a server acknowledges it.</p>
+    <p>A photograph cannot confirm a disease. Contact a registered veterinarian when you are concerned; do not delay care while waiting for the app.</p>
+    <form action="/api/sync" method="post" enctype="multipart/form-data">
+      <label for="animal_type">Type of poultry</label>
+      <select id="animal_type" name="animal_type" required>
+        <option value="">Choose one</option>
+        <option>Broiler</option><option>Layer</option><option>Chick</option>
+        <option>Local chicken</option><option>Other poultry</option>
+      </select>
+      <label for="image">Photo (JPG or PNG, up to 8 MB)</label>
+      <input id="image" name="image" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png" required>
+      <label for="symptoms">Visible changes noticed</label>
+      <textarea id="symptoms" name="visible_symptoms" maxlength="2000" required></textarea>
+      <label for="duration">How long have you noticed them?</label>
+      <input id="duration" name="affected_duration" maxlength="100" required>
+      <label><input type="checkbox" name="consent_to_process" value="yes" required> I agree to have this photo processed for this case.</label>
+      <label><input type="checkbox" name="consent_to_retain" value="yes" required> I agree to store this photo with the case on this device.</label>
+      <button id="submit-case" type="submit">Save on this device, then submit</button>
+    </form>
+    <noscript><p>JavaScript is required to save locally. This case will not be sent without local saving.</p></noscript>
+    <p id="local-case-status" role="status" aria-live="polite">Loading saved cases…</p>
+    <div id="local-case-list"></div>
+    <section id="server-result" aria-live="polite"></section>
+    <a href="/">Try VetSense again</a>
+  </main>
+</body>
+</html>

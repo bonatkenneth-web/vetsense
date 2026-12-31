@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import json
 import sqlite3
 from email import policy
 from email.parser import BytesParser
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from case_analysis import ANIMAL_TYPES, CaseError, submit_case
+from case_analysis import ANIMAL_TYPES, CaseConflict, CaseError, submit_case
 from image_uploads import MAX_IMAGE_BYTES
 
 
@@ -99,6 +100,8 @@ def _page(message: str = "", case: dict[str, Any] | None = None) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Submit a poultry photo for safe educational support.">
+  <script src="/local-cases.js" defer></script>
+  <script src="/app.js" defer></script>
   <title>VetSense poultry observation</title>
   <style>
     :root {{ color-scheme: light; font-family: system-ui, sans-serif; color: #17231c; background: #f2f6f1; }}
@@ -131,7 +134,7 @@ def _page(message: str = "", case: dict[str, Any] | None = None) -> str:
   </header>
   {error}
   {result}
-  <form action="/submit" method="post" enctype="multipart/form-data">
+    <form action="/api/sync" method="post" enctype="multipart/form-data">
     <label for="animal_type">Type of poultry</label>
     <select id="animal_type" name="animal_type" required><option value="">Choose one</option>{options}</select>
 
@@ -151,8 +154,16 @@ def _page(message: str = "", case: dict[str, Any] | None = None) -> str:
       I agree that the image will be stored with this case on this device.</label>
 
     <p class="notice">A photo cannot confirm a disease. VetSense does not provide medicine or treatment instructions. Contact a registered veterinarian for an assessment.</p>
-    <button type="submit">Submit observation</button>
+    <button id="submit-case" type="submit">Save on this device, then submit</button>
   </form>
+  <section aria-labelledby="local-cases-title">
+    <h2 id="local-cases-title">Cases saved in this browser</h2>
+    <p>Case details and photos are saved in this browser before submission. Browser storage is not encrypted and can be cleared in browser settings. Use a device and browser profile you control.</p>
+    <p id="local-case-status" role="status" aria-live="polite">Loading saved cases…</p>
+    <div id="local-case-list"></div>
+  </section>
+  <section id="server-result" aria-live="polite"></section>
+  <noscript><p class="notice">JavaScript is required to save a case locally before submission. No case will be sent unless local saving is available.</p></noscript>
   <footer>Submissions are stored in this local project database and upload folder. Keep this app on a trusted device.</footer>
 </main></body></html>"""
 
@@ -199,40 +210,90 @@ def make_handler(
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _respond_asset(self, asset_path: Path, content_type: str, *, service_worker: bool = False) -> None:
+            try:
+                payload = asset_path.read_bytes()
+            except OSError:
+                self._respond(404, _page("Page not found."))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-cache")
+            if service_worker:
+                self.send_header("Service-Worker-Allowed", "/")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def _respond_json(self, status: int, value: dict[str, Any]) -> None:
+            payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
 
         def do_GET(self) -> None:
-            if urlparse(self.path).path != "/":
+            path = urlparse(self.path).path
+            assets = {
+                "/app.js": (ROOT / "web" / "app.js", "text/javascript; charset=utf-8", False),
+                "/local-cases.js": (ROOT / "web" / "local-cases.js", "text/javascript; charset=utf-8", False),
+                "/service-worker.js": (ROOT / "web" / "service-worker.js", "text/javascript; charset=utf-8", True),
+                "/offline.html": (ROOT / "web" / "offline.html", "text/html; charset=utf-8", False),
+            }
+            if path in assets:
+                asset_path, content_type, service_worker = assets[path]
+                self._respond_asset(asset_path, content_type, service_worker=service_worker)
+                return
+            if path != "/":
                 self._respond(404, _page("Page not found."))
                 return
             self._respond(200, _page())
 
         def do_POST(self) -> None:
-            if urlparse(self.path).path != "/submit":
+            path = urlparse(self.path).path
+            is_sync_api = path == "/api/sync"
+            if path not in {"/submit", "/api/sync"}:
                 self._respond(404, _page("Page not found."))
                 return
+
+            def send_error(status: int, message: str) -> None:
+                if is_sync_api:
+                    self._respond_json(status, {"error": message})
+                else:
+                    self._respond(status, _page(message))
+
             content_type = self.headers.get("Content-Type", "")
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
             if length <= 0:
-                self._respond(400, _page("The form was empty. Please try again."))
+                send_error(400, "The form was empty. Please try again.")
                 return
             if length > MAX_REQUEST_BYTES:
-                self._respond(413, _page("The upload is too large. Image files must be 8 MB or smaller."))
+                send_error(413, "The upload is too large. Image files must be 8 MB or smaller.")
                 return
 
             raw = self.rfile.read(length)
             try:
                 fields, image_data = parse_multipart_form(content_type, raw)
             except ValueError as error:
-                self._respond(400, _page(str(error)))
+                send_error(400, str(error))
                 return
             if image_data is None:
-                self._respond(400, _page("Choose a photo before submitting the case."))
+                send_error(400, "Choose a photo before submitting the case.")
+                return
+            client_case_id = fields.get("client_case_id")
+            if is_sync_api and not client_case_id:
+                send_error(400, "A client case ID is required for synchronization.")
                 return
             try:
                 case = submit_case(
@@ -245,13 +306,28 @@ def make_handler(
                     consent_to_process=fields.get("consent_to_process") == "yes",
                     consent_to_retain=fields.get("consent_to_retain") == "yes",
                     model_adapter=model_adapter,
+                    client_case_id=client_case_id,
                 )
+            except CaseConflict as error:
+                send_error(409, str(error))
+                return
             except (CaseError, ValueError) as error:
-                self._respond(400, _page(str(error)))
+                send_error(400, str(error))
                 return
             except (OSError, sqlite3.Error, FileNotFoundError) as error:
                 self.log_error("Case submission failed: %s", error)
-                self._respond(500, _page("The case could not be saved. Please try again or contact a veterinarian directly."))
+                send_error(500, "The case could not be saved. Please try again or contact a veterinarian directly.")
+                return
+            if is_sync_api:
+                result_html = _page(case=case) if case.get("analysis") else ""
+                self._respond_json(200, {
+                    "status": "acknowledged",
+                    "duplicate": bool(case.get("duplicate")),
+                    "observation_id": case["observation_id"],
+                    "case_reference": f"VS-{case['observation_id']}",
+                    "analysis": case.get("analysis"),
+                    "result_html": result_html,
+                })
                 return
             self._respond(200, _page(case=case))
 
@@ -270,6 +346,7 @@ def check_database(database: Path) -> None:
     required = {
         "visible_symptoms", "affected_duration", "image_quality_status",
         "model_name", "model_version", "analysis_status", "analysis_result_json",
+        "client_case_id", "sync_payload_sha256",
     }
     if not required.issubset(columns):
         raise RuntimeError("Case fields are missing. Run python3 migrate.py before starting the app.")

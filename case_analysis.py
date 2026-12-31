@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sqlite3
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,51 @@ MAX_SYMPTOM_LENGTH = 2000
 MAX_DURATION_LENGTH = 100
 class CaseError(ValueError):
     """Raised when submitted case information is incomplete or invalid."""
+
+
+class CaseConflict(CaseError):
+    """Raised when a client case ID is reused with different case data."""
+
+
+def _payload_digest(
+    image_data: bytes,
+    animal_type: str,
+    symptoms: str,
+    duration: str,
+) -> str:
+    digest = hashlib.sha256()
+    for value in (animal_type.encode("utf-8"), symptoms.encode("utf-8"), duration.encode("utf-8"), image_data):
+        digest.update(len(value).to_bytes(8, "big"))
+        digest.update(value)
+    return digest.hexdigest()
+
+
+def _existing_client_case(database: Path, client_case_id: str, payload_digest: str) -> dict[str, Any] | None:
+    with sqlite3.connect(database) as connection:
+        row = connection.execute(
+            "SELECT observation_id, image_storage_key, bird_type, visible_symptoms, "
+            "affected_duration, sync_payload_sha256, analysis_result_json "
+            "FROM image_observations WHERE client_case_id = ?",
+            (client_case_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    if row[5] != payload_digest:
+        raise CaseConflict("This case ID was already used for different case data.")
+    try:
+        analysis = json.loads(row[6]) if row[6] else None
+    except (TypeError, json.JSONDecodeError):
+        analysis = None
+    return {
+        "observation_id": int(row[0]),
+        "image_storage_key": row[1],
+        "animal_type": row[2],
+        "visible_symptoms": row[3] or "",
+        "affected_duration": row[4] or "",
+        "analysis": analysis,
+        "client_case_id": client_case_id,
+        "duplicate": True,
+    }
 
 
 def find_supporting_knowledge(database: Path, query: str, limit: int = 5) -> list[dict[str, Any]]:
@@ -129,6 +176,7 @@ def submit_case(
     consent_to_process: bool,
     consent_to_retain: bool,
     model_adapter: Any | None = None,
+    client_case_id: str | None = None,
 ) -> dict[str, Any]:
     """Save a case and run optional model analysis through the Phase 4 service."""
     animal_type = animal_type.strip()
@@ -145,6 +193,17 @@ def submit_case(
     if not database.is_file():
         raise FileNotFoundError(f"Database not found: {database}. Run migrate.py first.")
 
+    if client_case_id is not None:
+        try:
+            client_case_id = str(uuid.UUID(client_case_id))
+        except (ValueError, AttributeError) as error:
+            raise CaseError("The client case ID is invalid.") from error
+    payload_digest = _payload_digest(image_data, animal_type, symptoms, duration)
+    if client_case_id:
+        existing = _existing_client_case(database, client_case_id, payload_digest)
+        if existing is not None:
+            return existing
+
     image_key = store_image(image_data, upload_directory)
     try:
         query = " ".join(part for part in (animal_type, symptoms) if part)
@@ -155,8 +214,8 @@ def submit_case(
                 "INSERT INTO image_observations "
                 "(animal_group, bird_type, visible_symptoms, affected_duration, "
                 "image_category, image_storage_key, consent_to_process, consent_to_retain, "
-                "analysis_status, limitations_shown, escalation_message) "
-                "VALUES ('poultry', ?, ?, ?, 'farmer_upload', ?, 1, 1, 'pending', ?, ?)",
+                "analysis_status, limitations_shown, escalation_message, client_case_id, sync_payload_sha256) "
+                "VALUES ('poultry', ?, ?, ?, 'farmer_upload', ?, 1, 1, 'pending', ?, ?, ?, ?)",
                 (
                     animal_type,
                     symptoms or None,
@@ -164,9 +223,19 @@ def submit_case(
                     image_key,
                     "No image analysis was performed; ordinary photos cannot confirm a disease.",
                     NO_MODEL_MESSAGE,
+                    client_case_id,
+                    payload_digest if client_case_id else None,
                 ),
             )
             observation_id = int(cursor.lastrowid)
+    except sqlite3.IntegrityError:
+        (upload_directory / image_key).unlink(missing_ok=True)
+        if client_case_id:
+            existing = _existing_client_case(database, client_case_id, payload_digest)
+            if existing is not None:
+                return existing
+        raise
+    try:
         result = analyze_case(
             case_reference=f"VS-{observation_id}",
             species="Chicken",
@@ -217,4 +286,6 @@ def submit_case(
         "visible_symptoms": symptoms,
         "affected_duration": duration,
         "analysis": result,
+        "client_case_id": client_case_id,
+        "duplicate": False,
     }

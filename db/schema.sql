@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS image_observations (
     analysis_status TEXT NOT NULL DEFAULT 'pending'
         CHECK(analysis_status IN ('pending','analysis_unavailable','completed')),
     analysis_result_json TEXT,
+    client_case_id TEXT,
+    sync_payload_sha256 TEXT,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
     deleted_at TEXT
 );
@@ -129,6 +131,8 @@ CREATE TABLE IF NOT EXISTS quizzes (
 CREATE INDEX IF NOT EXISTS idx_content_status ON content_items(status);
 CREATE INDEX IF NOT EXISTS idx_content_type ON content_items(content_type);
 CREATE INDEX IF NOT EXISTS idx_observation_created ON image_observations(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_observation_client_case_id
+    ON image_observations(client_case_id) WHERE client_case_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_reviews_content_version_decision
     ON reviews(content_id, content_version, decision, review_id);
 CREATE INDEX IF NOT EXISTS idx_content_sources_source_id ON content_sources(source_id);
