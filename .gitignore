@@ -45,3 +45,9 @@ training/outputs/
 *.pth
 *.onnx
 .ipynb_checkpoints/
+
+# Android / Gradle
+/android/.gradle/
+/android/.kotlin/
+/android/**/build/
+/android/local.properties
