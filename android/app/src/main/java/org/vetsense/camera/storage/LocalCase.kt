@@ -22,6 +22,9 @@ data class LocalCase(
 
 @Dao
 interface LocalCaseDao {
+    @Query("SELECT * FROM local_cases ORDER BY updatedAtMillis DESC, createdAtMillis DESC")
+    fun observeAll(): Flow<List<LocalCase>>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfMissing(localCase: LocalCase)
 

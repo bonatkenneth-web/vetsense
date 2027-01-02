@@ -3,18 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import html
 import json
+import ssl
 import sqlite3
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from case_analysis import ANIMAL_TYPES, CaseConflict, CaseError, submit_case
 from image_uploads import MAX_IMAGE_BYTES
+from auth_review import AuthenticationError, AuthorizationError, login
+from auth_review import (
+    administrator_review_case_page, case_review_history, contribution_case_photos, contribution_case_review_history,
+    list_assigned_cases, read_assigned_case_photo, read_assigned_contribution_photo,
+    record_case_review, record_contribution_case_review,
+)
+from contribution_sync import (
+    ContributionConflict, ContributionError, accept_case, accept_photo,
+    withdraw_case_processing_consent, withdraw_photo_consent,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -200,6 +212,8 @@ def make_handler(
     database: Path,
     upload_directory: Path,
     model_adapter: Any | None = None,
+    *,
+    secure_contribution_api: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
     class VetSenseHandler(BaseHTTPRequestHandler):
         server_version = "VetSenseLocal/1.0"
@@ -225,6 +239,13 @@ def make_handler(
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'self'; connect-src 'self'; "
+                "style-src 'unsafe-inline'; img-src 'self' blob:; form-action 'self'; "
+                "base-uri 'none'; frame-ancestors 'none'",
+            )
             if service_worker:
                 self.send_header("Service-Worker-Allowed", "/")
             self.end_headers()
@@ -237,14 +258,39 @@ def make_handler(
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+            if secure_contribution_api:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
             self.end_headers()
             self.wfile.write(payload)
 
         def do_GET(self) -> None:
             path = urlparse(self.path).path
+            if path == "/reviewer":
+                if not secure_contribution_api:
+                    self._respond(404, _page("Page not found."))
+                else:
+                    self._respond_asset(ROOT / "web" / "reviewer.html", "text/html; charset=utf-8")
+                return
+            if path == "/review-admin":
+                if not secure_contribution_api:
+                    self._respond(404, _page("Page not found."))
+                else:
+                    self._respond_asset(ROOT / "web" / "review-admin.html", "text/html; charset=utf-8")
+                return
+            if path == "/review-admin.js":
+                self._respond_asset(ROOT / "web" / "review-admin.js", "text/javascript; charset=utf-8")
+                return
+            if path.startswith("/api/v1/reviewer/"):
+                self._reviewer_api(path)
+                return
+            if path == "/api/v1/admin/review-cases":
+                self._administrator_api(urlparse(self.path).query)
+                return
             assets = {
                 "/app.js": (ROOT / "web" / "app.js", "text/javascript; charset=utf-8", False),
                 "/local-cases.js": (ROOT / "web" / "local-cases.js", "text/javascript; charset=utf-8", False),
+                "/reviewer.js": (ROOT / "web" / "reviewer.js", "text/javascript; charset=utf-8", False),
                 "/service-worker.js": (ROOT / "web" / "service-worker.js", "text/javascript; charset=utf-8", True),
                 "/offline.html": (ROOT / "web" / "offline.html", "text/html; charset=utf-8", False),
             }
@@ -259,6 +305,12 @@ def make_handler(
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+            if path.startswith("/api/v1/reviewer/"):
+                self._reviewer_api(path)
+                return
+            if path.startswith("/api/v1/"):
+                self._contribution_api(path)
+                return
             is_sync_api = path == "/api/sync"
             if path not in {"/submit", "/api/sync"}:
                 self._respond(404, _page("Page not found."))
@@ -331,6 +383,228 @@ def make_handler(
                 return
             self._respond(200, _page(case=case))
 
+        def _contribution_api(self, path: str) -> None:
+            if not secure_contribution_api:
+                self._respond_json(404, {"error": "Not found."})
+                return
+            token = ""
+            if path != "/api/v1/login":
+                authorization = self.headers.get("Authorization", "")
+                scheme, _, token = authorization.partition(" ")
+                if scheme.lower() != "bearer" or not token:
+                    self._respond_json(401, {"error": "Authentication is required."})
+                    return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._respond_json(400, {"error": "Content length is invalid."})
+                return
+            if length <= 0 or length > MAX_IMAGE_BYTES + 96 * 1024:
+                self._respond_json(413 if length > MAX_IMAGE_BYTES + 96 * 1024 else 400,
+                                   {"error": "Request size is invalid."})
+                return
+            raw = self.rfile.read(length)
+            try:
+                if path == "/api/v1/login":
+                    if self.headers.get_content_type() != "application/json":
+                        raise ContributionError("JSON credentials are required.")
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ContributionError("JSON credentials must be an object.")
+                    bearer, principal = login(database, payload.get("username", ""), payload.get("password", ""))
+                    self._respond_json(200, {"access_token": bearer, "token_type": "Bearer",
+                                             "expires_in": 8 * 60 * 60, "role": principal.role})
+                    return
+                if path == "/api/v1/contributions/cases":
+                    if self.headers.get_content_type() != "application/json":
+                        raise ContributionError("JSON case metadata is required.")
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ContributionError("Case metadata must be a JSON object.")
+                    result = accept_case(
+                        database, token, client_case_id=payload.get("client_case_id", ""),
+                        metadata=payload.get("metadata"),
+                        case_processing_consent=payload.get("case_processing_consent") is True,
+                        policy_version=payload.get("policy_version", ""),
+                    )
+                    self._respond_json(200, result)
+                    return
+                if path.startswith("/api/v1/contributions/") and path.endswith("/consent/withdraw"):
+                    if self.headers.get_content_type() != "application/json":
+                        raise ContributionError("JSON withdrawal details are required.")
+                    payload = json.loads(raw.decode("utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ContributionError("Withdrawal details must be a JSON object.")
+                    parts = path.strip("/").split("/")
+                    if len(parts) == 7 and parts[3] == "cases" and parts[5:] == ["consent", "withdraw"]:
+                        if payload.get("purpose") != "case_processing":
+                            raise ContributionError("Case withdrawal purpose must be case_processing.")
+                        withdraw_case_processing_consent(
+                            database, token, parts[4], policy_version=payload.get("policy_version", ""),
+                        )
+                    elif len(parts) == 7 and parts[3] == "photos" and parts[5:] == ["consent", "withdraw"]:
+                        withdraw_photo_consent(
+                            database, token, parts[4], purpose=payload.get("purpose", ""),
+                            policy_version=payload.get("policy_version", ""),
+                        )
+                    else:
+                        self._respond_json(404, {"error": "Not found."})
+                        return
+                    self._respond_json(200, {"status": "withdrawal_recorded"})
+                    return
+                parts = path.strip("/").split("/")
+                if len(parts) == 7 and parts[:3] == ["api", "v1", "contributions"] and parts[3] == "cases" and parts[5] == "photos":
+                    case_id, client_photo_id = parts[4], parts[6]
+                    try:
+                        metadata = json.loads(self.headers.get("X-Photo-Metadata", "{}"))
+                        training_consent = self.headers.get("X-AI-Training-Consent", "false").lower() == "true"
+                        result = accept_photo(
+                            database, token, upload_directory, case_id=case_id,
+                            client_photo_id=client_photo_id, photo_data=raw,
+                            expected_sha256=self.headers.get("X-Photo-SHA256", ""), metadata=metadata,
+                            photo_upload_consent=self.headers.get("X-Photo-Upload-Consent", "false").lower() == "true",
+                            future_ai_training_consent=training_consent,
+                            policy_version=self.headers.get("X-Consent-Policy-Version", ""),
+                        )
+                    except (json.JSONDecodeError, TypeError) as error:
+                        raise ContributionError("Photo metadata must be a JSON object.") from error
+                    self._respond_json(200, result)
+                    return
+                self._respond_json(404, {"error": "Not found."})
+            except AuthenticationError:
+                self._respond_json(401, {"error": "Username or password is invalid."})
+            except AuthorizationError:
+                self._respond_json(403, {"error": "This account cannot access the requested contribution."})
+            except ContributionConflict as error:
+                self._respond_json(409, {"error": str(error)})
+            except (ContributionError, ValueError, UnicodeDecodeError) as error:
+                self._respond_json(400, {"error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                self.log_error("Secure contribution operation failed: %s", error)
+                self._respond_json(500, {"error": "The contribution could not be saved."})
+
+        def _reviewer_api(self, path: str) -> None:
+            if not secure_contribution_api:
+                self._respond_json(404, {"error": "Not found."})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                self._respond_json(401, {"error": "Authentication is required."})
+                return
+            try:
+                parts = path.strip("/").split("/")
+                if self.command == "GET" and path == "/api/v1/reviewer/cases":
+                    self._respond_json(200, {"cases": list_assigned_cases(database, token)})
+                    return
+                if len(parts) >= 5 and parts[:3] == ["api", "v1", "reviewer"] and parts[3] == "contributions":
+                    case_id = parts[4]
+                    if self.command == "GET" and parts[5:] == ["photos"]:
+                        self._respond_json(200, {"photos": contribution_case_photos(database, token, case_id)})
+                        return
+                    if self.command == "GET" and len(parts) == 7 and parts[5] == "photos":
+                        image, media_type = read_assigned_contribution_photo(
+                            database, token, case_id, parts[6], upload_directory
+                        )
+                        self.send_response(200)
+                        self.send_header("Content-Type", media_type)
+                        self.send_header("Content-Length", str(len(image)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                        self.end_headers()
+                        self.wfile.write(image)
+                        return
+                    if self.command == "GET" and parts[5:] == ["reviews"]:
+                        self._respond_json(200, {"reviews": contribution_case_review_history(database, token, case_id)})
+                        return
+                    if self.command == "POST" and parts[5:] == ["reviews"]:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length <= 0 or length > 64 * 1024 or self.headers.get_content_type() != "application/json":
+                            raise ContributionError("Review request size or content type is invalid.")
+                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                        if not isinstance(payload, dict):
+                            raise ContributionError("Review fields must be a JSON object.")
+                        review_id = record_contribution_case_review(
+                            database, token, case_id, decision=payload.get("decision", ""),
+                            label_type=payload.get("label_type", ""), label_code=payload.get("label_code"),
+                            visible_findings=payload.get("visible_findings", ""),
+                            uncertainty=payload.get("uncertainty", ""), review_notes=payload.get("review_notes"),
+                            supersedes_review_id=payload.get("supersedes_review_id"),
+                        )
+                        self._respond_json(201, {"status": "review_recorded", "review_id": review_id})
+                        return
+                if len(parts) >= 5 and parts[:3] == ["api", "v1", "reviewer"] and parts[3] == "cases":
+                    try:
+                        observation_id = int(parts[4])
+                    except ValueError as error:
+                        raise ContributionError("Case reference is invalid.") from error
+                    if self.command == "GET" and parts[5:] == ["photo"]:
+                        image, media_type = read_assigned_case_photo(database, token, observation_id, upload_directory)
+                        self.send_response(200)
+                        self.send_header("Content-Type", media_type)
+                        self.send_header("Content-Length", str(len(image)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.send_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+                        self.end_headers()
+                        self.wfile.write(image)
+                        return
+                    if self.command == "GET" and parts[5:] == ["reviews"]:
+                        self._respond_json(200, {"reviews": case_review_history(database, token, observation_id)})
+                        return
+                    if self.command == "POST" and parts[5:] == ["reviews"]:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        if length <= 0 or length > 64 * 1024:
+                            raise ContributionError("Review request size is invalid.")
+                        if self.headers.get_content_type() != "application/json":
+                            raise ContributionError("JSON review fields are required.")
+                        payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                        if not isinstance(payload, dict):
+                            raise ContributionError("Review fields must be a JSON object.")
+                        review_id = record_case_review(
+                            database, token, observation_id,
+                            decision=payload.get("decision", ""), label_type=payload.get("label_type", ""),
+                            label_code=payload.get("label_code"), visible_findings=payload.get("visible_findings", ""),
+                            uncertainty=payload.get("uncertainty", ""), review_notes=payload.get("review_notes"),
+                            supersedes_review_id=payload.get("supersedes_review_id"),
+                        )
+                        self._respond_json(201, {"status": "review_recorded", "review_id": review_id})
+                        return
+                self._respond_json(404, {"error": "Not found."})
+            except AuthenticationError:
+                self._respond_json(401, {"error": "Authentication is required."})
+            except AuthorizationError:
+                self._respond_json(403, {"error": "This case is not assigned to the signed-in veterinarian."})
+            except (ContributionError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
+                self._respond_json(400, {"error": str(error)})
+            except (OSError, sqlite3.Error) as error:
+                self.log_error("Veterinary review operation failed: %s", error)
+                self._respond_json(500, {"error": "The review request could not be completed."})
+
+        def _administrator_api(self, query_string: str) -> None:
+            if not secure_contribution_api:
+                self._respond_json(404, {"error": "Not found."})
+                return
+            scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+            if scheme.lower() != "bearer" or not token:
+                self._respond_json(401, {"error": "Authentication is required."})
+                return
+            try:
+                values = parse_qs(query_string, keep_blank_values=True)
+                page = int(values.get("page", ["1"])[0])
+                page_size = int(values.get("page_size", ["25"])[0])
+                result = administrator_review_case_page(
+                    database, token, query=values.get("q", [""])[0], page=page, page_size=page_size,
+                    assignment=values.get("assignment", ["all"])[0], review=values.get("review", ["all"])[0],
+                )
+                self._respond_json(200, result)
+            except AuthenticationError:
+                self._respond_json(401, {"error": "Authentication is required."})
+            except AuthorizationError:
+                self._respond_json(403, {"error": "Administrator permission is required."})
+            except (ContributionError, ValueError, sqlite3.Error) as error:
+                self._respond_json(400, {"error": str(error)})
+
         def log_message(self, format: str, *args: Any) -> None:
             # Avoid logging submitted symptoms or image metadata in terminal logs.
             super().log_message(format, *args)
@@ -358,11 +632,32 @@ def main() -> None:
     parser.add_argument("--uploads", type=Path, default=DEFAULT_UPLOAD_DIRECTORY, help="Private upload directory")
     parser.add_argument("--host", default="127.0.0.1", help="Listen address (default is local device only)")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--tls-cert", type=Path, help="TLS certificate PEM; required for non-loopback binds and contribution APIs")
+    parser.add_argument("--tls-key", type=Path, help="TLS private key PEM; required with --tls-cert")
     args = parser.parse_args()
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be supplied together")
+    if not args.tls_cert:
+        try:
+            is_loopback = ipaddress.ip_address(args.host).is_loopback
+        except ValueError:
+            is_loopback = args.host.lower() == "localhost"
+        if not is_loopback:
+            parser.error("A TLS certificate and key are required for non-loopback binds")
     check_database(args.db)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(args.db, args.uploads))
-    print(f"VetSense local app: http://{args.host}:{args.port}")
-    print("Stop with Ctrl+C. Do not expose this prototype to the public internet.")
+    secure_api = bool(args.tls_cert)
+    server = ThreadingHTTPServer(
+        (args.host, args.port),
+        make_handler(args.db, args.uploads, secure_contribution_api=secure_api),
+    )
+    scheme = "https" if secure_api else "http"
+    if secure_api:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(args.tls_cert, args.tls_key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    print(f"VetSense app: {scheme}://{args.host}:{args.port}")
+    print("Stop with Ctrl+C. Use a reviewed TLS certificate and controlled network for remote access.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

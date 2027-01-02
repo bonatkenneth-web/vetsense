@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>VetSense veterinary review</title>
+  <style>
+    :root { font-family: system-ui, sans-serif; color: #17231c; background: #f2f6f1; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 1rem; }
+    main { max-width: 62rem; margin: auto; }
+    section, form, article { background: white; border: 1px solid #d5dfd6; border-radius: .8rem; padding: 1rem; margin: .8rem 0; }
+    label { display: block; margin: .8rem 0 .25rem; font-weight: 650; }
+    input, select, textarea, button { font: inherit; padding: .7rem; }
+    input, select, textarea { width: 100%; border: 1px solid #87968b; border-radius: .45rem; }
+    textarea { min-height: 5rem; }
+    button { cursor: pointer; border: 0; border-radius: .45rem; background: #17653c; color: white; font-weight: 650; }
+    button.secondary { background: #e5eee7; color: #17231c; }
+    .grid { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
+    .case-button { display: block; width: 100%; margin: .35rem 0; text-align: left; }
+    #photo { max-width: 100%; max-height: 28rem; object-fit: contain; background: #eef1ee; }
+    [role=status] { min-height: 1.5rem; }
+    .muted { color: #435248; }
+  </style>
+</head>
+<body><main>
+  <h1>Veterinary case review</h1>
+  <p class="muted">Only cases assigned to your authenticated veterinarian account are shown. Farmer observations remain separate from your review findings.</p>
+  <section id="login-panel">
+    <h2>Sign in</h2>
+    <form id="login-form">
+      <label for="username">Username</label><input id="username" autocomplete="username" required>
+      <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+  <section id="workspace" hidden>
+    <button id="logout" class="secondary" type="button">Sign out</button>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div class="grid">
+      <section><h2>Assigned cases</h2><div id="case-list"></div></section>
+      <section id="case-panel"><h2>Case details</h2><p id="case-details">Select an assigned case.</p><div id="photo-list"></div><img id="photo" alt="Case photograph" hidden></section>
+    </div>
+    <section id="review-panel" hidden>
+      <h2>Record veterinary review</h2>
+      <form id="review-form">
+        <label for="decision">Decision</label>
+        <select id="decision"><option value="veterinarian_confirmed">Veterinarian-confirmed finding</option><option value="corrected">Correct an earlier review</option><option value="inconclusive">Inconclusive</option><option value="rejected">Reject contribution</option></select>
+        <label for="label-type">Review label type</label>
+        <select id="label-type"></select>
+        <label for="label-code">Label code (optional)</label><input id="label-code" maxlength="128">
+        <label for="findings">Visible findings</label><textarea id="findings" required></textarea>
+        <label for="uncertainty">Uncertainty and limitations</label><textarea id="uncertainty" required></textarea>
+        <label for="notes">Review notes (optional)</label><textarea id="notes"></textarea>
+        <label for="supersedes">Earlier review to correct (required for correction)</label><select id="supersedes"><option value="">No earlier review</option></select>
+        <button type="submit">Save review</button>
+      </form>
+      <h3>Review history</h3><div id="history"></div>
+    </section>
+  </section>
+</main><script src="/reviewer.js" defer></script></body></html>

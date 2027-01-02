@@ -27,7 +27,18 @@ class PhotoStorageInstrumentedTest {
         try {
             val now = System.currentTimeMillis()
             first.localCaseDao().insertIfMissing(LocalCase(caseId, farmerReportedSymptoms = "Feathers look rough", createdAtMillis = now, updatedAtMillis = now))
-            first.casePhotoDao().insert(CasePhoto("photo-1", caseId, "case-photos/$caseId/photo-1.jpg", now, 800, 600, 1234L, StoredQualityStatus.UNCERTAIN, "a".repeat(64)))
+            val secondCaseId = UUID.randomUUID().toString()
+            first.localCaseDao().insertIfMissing(LocalCase(secondCaseId, farmerReportedSymptoms = "", createdAtMillis = now + 1, updatedAtMillis = now + 1))
+            first.casePhotoDao().insertPhotoWithConsent(
+                CasePhoto("photo-1", caseId, "case-photos/$caseId/photo-1.jpg", now, 800, 600, 1234L, StoredQualityStatus.UNCERTAIN, "a".repeat(64)),
+                listOf(
+                    PhotoConsentRecord("case-processing", "CASE", caseId, ConsentPurpose.CASE_PROCESSING, true, "test-v1", now),
+                    PhotoConsentRecord("case-upload", "CASE", caseId, ConsentPurpose.PHOTO_UPLOAD, false, "test-v1", now),
+                    PhotoConsentRecord("case-training", "CASE", caseId, ConsentPurpose.FUTURE_AI_TRAINING, false, "test-v1", now),
+                    PhotoConsentRecord("photo-upload", "PHOTO", "photo-1", ConsentPurpose.PHOTO_UPLOAD, false, "test-v1", now),
+                    PhotoConsentRecord("photo-training", "PHOTO", "photo-1", ConsentPurpose.FUTURE_AI_TRAINING, false, "test-v1", now),
+                ),
+            )
         } finally {
             first.close()
         }
@@ -36,7 +47,21 @@ class PhotoStorageInstrumentedTest {
             .build()
         try {
             assertEquals("Feathers look rough", reopened.localCaseDao().observe(caseId).first()?.farmerReportedSymptoms)
+            assertEquals(2, reopened.localCaseDao().observeAll().first().size)
             assertEquals(listOf("photo-1"), reopened.casePhotoDao().observeForCase(caseId).first().map { it.photoId })
+            val consentHistory = reopened.casePhotoDao().observeConsentHistory(caseId).first()
+            assertEquals(true, consentHistory.single { it.purpose == ConsentPurpose.CASE_PROCESSING }.granted)
+            assertEquals(false, consentHistory.single { it.purpose == ConsentPurpose.PHOTO_UPLOAD }.granted)
+            assertEquals(false, consentHistory.single { it.purpose == ConsentPurpose.FUTURE_AI_TRAINING }.granted)
+            val photoConsentHistory = reopened.casePhotoDao().observeConsentHistory("photo-1").first()
+            assertEquals(false, photoConsentHistory.single { it.purpose == ConsentPurpose.FUTURE_AI_TRAINING }.granted)
+            reopened.casePhotoDao().insertConsentRecords(
+                listOf(PhotoConsentRecord("training-withdrawal", "PHOTO", "photo-1", ConsentPurpose.FUTURE_AI_TRAINING, false, "test-v2", now + 100, now + 100)),
+            )
+            val preservedHistory = reopened.casePhotoDao().observeConsentHistory("photo-1").first()
+            assertEquals(2, preservedHistory.size)
+            assertEquals("test-v1", preservedHistory.first { it.recordId == "photo-training" }.policyVersion)
+            assertEquals(now + 100, preservedHistory.first { it.recordId == "training-withdrawal" }.withdrawnAtMillis)
         } finally {
             reopened.close()
             context.deleteDatabase(dbName)
@@ -56,6 +81,8 @@ class PhotoStorageInstrumentedTest {
         } finally { bitmap.recycle() }
         ExifInterface(firstFile).apply {
             setAttribute(ExifInterface.TAG_GPS_LATITUDE, "01/1,02/1,03/1")
+            setAttribute(ExifInterface.TAG_GPS_DEST_LONGITUDE, "04/1,05/1,06/1")
+            setAttribute(ExifInterface.TAG_GPS_PROCESSING_METHOD, "farm-location")
             setAttribute(ExifInterface.TAG_MAKE, "test-device")
             saveAttributes()
         }
@@ -67,6 +94,8 @@ class PhotoStorageInstrumentedTest {
         assertTrue(firstMetadata.sha256.matches(Regex("[0-9a-f]{64}")))
         val cleanedExif = ExifInterface(firstFile)
         assertEquals(null, cleanedExif.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
+        assertEquals(null, cleanedExif.getAttribute(ExifInterface.TAG_GPS_DEST_LONGITUDE))
+        assertEquals(null, cleanedExif.getAttribute(ExifInterface.TAG_GPS_PROCESSING_METHOD))
         assertEquals(null, cleanedExif.getAttribute(ExifInterface.TAG_MAKE))
 
         val database = Room.inMemoryDatabaseBuilder(context, PhotoDatabase::class.java).build()
@@ -96,4 +125,26 @@ class PhotoStorageInstrumentedTest {
             store.delete(secondFile)
         }
     }
+    @Test fun cleanupRemovesOnlyOldUnreferencedCaptureFiles() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val caseId = UUID.randomUUID().toString()
+        val store = PrivatePhotoStore(context)
+        val (_, keepFile) = store.newCaptureFile(caseId)
+        val (_, orphanFile) = store.newCaptureFile(caseId)
+        keepFile.writeText("kept")
+        orphanFile.writeText("orphan")
+        keepFile.setLastModified(1L)
+        orphanFile.setLastModified(1L)
+        try {
+            val keepReference = keepFile.relativeTo(context.filesDir).path
+            val removed = store.cleanupOrphanedFiles(setOf(keepReference), System.currentTimeMillis())
+            assertEquals(1, removed)
+            assertTrue(keepFile.exists())
+            assertFalse(orphanFile.exists())
+        } finally {
+            store.delete(keepFile)
+            store.delete(orphanFile)
+        }
+    }
+
 }

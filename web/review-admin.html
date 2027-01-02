@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>VetSense case administration</title>
+  <style>
+    :root { font-family: system-ui, sans-serif; color: #17231c; background: #f2f6f1; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 1rem; }
+    main { max-width: 72rem; margin: auto; }
+    section, form { background: white; border: 1px solid #d5dfd6; border-radius: .8rem; padding: 1rem; margin: .8rem 0; }
+    label { display: block; margin: .8rem 0 .25rem; font-weight: 650; }
+    input, select, button { font: inherit; padding: .7rem; }
+    input, select { width: 100%; border: 1px solid #87968b; border-radius: .45rem; }
+    button { cursor: pointer; border: 0; border-radius: .45rem; background: #17653c; color: white; font-weight: 650; }
+    button.secondary { background: #e5eee7; color: #17231c; }
+    .grid { display: grid; gap: .8rem; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); align-items: end; }
+    [role=status] { min-height: 1.5rem; }
+    .muted { color: #435248; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; vertical-align: top; border-bottom: 1px solid #d5dfd6; padding: .65rem; }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body><main>
+  <h1>Case administration</h1>
+  <p class="muted">Administrator access only. This view shows brief case summaries and assignment/review state. Case detail and photographs remain in the assigned veterinarian workflow.</p>
+  <section id="login-panel">
+    <h2>Administrator sign in</h2>
+    <form id="login-form">
+      <label for="username">Username</label><input id="username" autocomplete="username" required>
+      <label for="password">Password</label><input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+    </form>
+  </section>
+  <section id="workspace" hidden>
+    <button id="logout" class="secondary" type="button">Sign out</button>
+    <p id="status" role="status" aria-live="polite"></p>
+    <form id="filters" class="grid">
+      <div><label for="query">Search case reference or farmer-reported text</label><input id="query" maxlength="200"></div>
+      <div><label for="assignment">Assignment</label><select id="assignment"><option value="all">All</option><option value="assigned">Assigned</option><option value="unassigned">Unassigned</option></select></div>
+      <div><label for="review">Veterinary review</label><select id="review"><option value="all">All</option><option value="pending">No review recorded</option><option value="reviewed">Review recorded</option></select></div>
+      <button type="submit">Search</button>
+    </form>
+    <div class="table-wrap"><table><thead><tr><th>Type</th><th>Case</th><th>Farmer-reported text</th><th>Assignment</th><th>Review history</th></tr></thead><tbody id="case-rows"></tbody></table></div>
+    <p id="page-summary"></p>
+    <button id="previous" class="secondary" type="button">Previous</button>
+    <button id="next" class="secondary" type="button">Next</button>
+  </section>
+</main><script src="/review-admin.js" defer></script></body></html>

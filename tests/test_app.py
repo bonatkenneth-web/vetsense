@@ -1,15 +1,22 @@
 import json
+import hashlib
+import io
 import sqlite3
 import tempfile
 import threading
 import unittest
 import uuid
+from email.message import Message
 from pathlib import Path
 from http.server import HTTPServer
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from app import _page, check_database, make_handler, parse_multipart_form
+from auth_review import (
+    assign_contribution_case_for_review, bootstrap_administrator, create_account,
+    login, revoke_contribution_case_assignment,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +61,38 @@ class WebAppTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
+    def call_handler_method(self, method_name: str, path: str, *, command: str,
+                            token: str | None = None, body: bytes = b"",
+                            headers: dict[str, str] | None = None):
+        """Invoke the real request-handler method in-process when sockets are unavailable."""
+        upload_directory = Path(self.temp_dir.name) / "uploads"
+        handler_type = make_handler(self.database, upload_directory, secure_contribution_api=True)
+        handler = handler_type.__new__(handler_type)
+        handler.command = command
+        handler.path = path
+        handler.headers = Message()
+        handler.headers["Content-Length"] = str(len(body))
+        for name, value in (headers or {}).items():
+            handler.headers[name] = value
+        if token:
+            handler.headers["Authorization"] = f"Bearer {token}"
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        captured = {}
+        handler._respond_json = lambda status, value: captured.update(status=status, value=value)
+        handler._respond = lambda status, value: captured.update(status=status, value=value)
+        handler.send_response = lambda status: captured.update(status=status)
+        handler.send_header = lambda *_args: None
+        handler.end_headers = lambda: None
+        handler.log_error = lambda *_args: None
+        if method_name == "_administrator_api":
+            getattr(handler, method_name)(path.partition("?")[2])
+        else:
+            getattr(handler, method_name)(path.partition("?")[0])
+        if "raw" not in captured:
+            captured["raw"] = handler.wfile.getvalue()
+        return captured
+
     def test_home_page_is_mobile_friendly_and_explains_limits(self) -> None:
         body = _page()
         self.assertIn('name="visible_symptoms"', body)
@@ -65,6 +104,150 @@ class WebAppTests(unittest.TestCase):
         self.assertIn('name="viewport"', body)
         self.assertIn('src="/app.js"', body)
         self.assertIn("cannot confirm a disease", body)
+
+    def test_reviewer_dashboard_keeps_review_fields_and_access_scope_explicit(self) -> None:
+        dashboard = (ROOT / "web" / "reviewer.html").read_text(encoding="utf-8")
+        script = (ROOT / "web" / "reviewer.js").read_text(encoding="utf-8")
+        self.assertIn("Only cases assigned to your authenticated veterinarian account", dashboard)
+        self.assertIn('id="findings"', dashboard)
+        self.assertIn('id="uncertainty"', dashboard)
+        self.assertIn('value="corrected"', dashboard)
+        self.assertIn('value="inconclusive"', dashboard)
+        self.assertIn("Authorization", script)
+        self.assertIn("supersedes_review_id", script)
+        self.assertNotIn("localStorage", script)
+        self.assertNotIn("innerHTML", script)
+
+    def test_admin_case_dashboard_has_search_and_pagination_without_persisted_tokens(self) -> None:
+        dashboard = (ROOT / "web" / "review-admin.html").read_text(encoding="utf-8")
+        script = (ROOT / "web" / "review-admin.js").read_text(encoding="utf-8")
+        self.assertIn("Administrator access only", dashboard)
+        self.assertIn('id="query"', dashboard)
+        self.assertIn('id="previous"', dashboard)
+        self.assertIn('id="next"', dashboard)
+        self.assertIn("/api/v1/admin/review-cases", script)
+        self.assertNotIn("localStorage", script)
+        self.assertNotIn("innerHTML", script)
+
+    def test_in_process_http_handler_farmer_to_veterinarian_journey_and_withdrawals(self) -> None:
+        """Exercise route handlers end-to-end without claiming a live socket test."""
+        bootstrap_administrator(self.database, "journey.admin", "admin-password-test-2027")
+        admin_login = self.call_handler_method(
+            "_contribution_api", "/api/v1/login", command="POST",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"username": "journey.admin", "password": "admin-password-test-2027"}).encode(),
+        )
+        self.assertEqual(admin_login["status"], 200)
+        admin_token = admin_login["value"]["access_token"]
+        vet_id = create_account(self.database, admin_token, "journey.vet", "vet-password-test-2027", "veterinarian")
+        farmer_id = create_account(self.database, admin_token, "journey.farmer", "farmer-password-test-2027", "farmer")
+        vet_login = self.call_handler_method(
+            "_contribution_api", "/api/v1/login", command="POST", headers={"Content-Type": "application/json"},
+            body=json.dumps({"username": "journey.vet", "password": "vet-password-test-2027"}).encode(),
+        )
+        farmer_login = self.call_handler_method(
+            "_contribution_api", "/api/v1/login", command="POST", headers={"Content-Type": "application/json"},
+            body=json.dumps({"username": "journey.farmer", "password": "farmer-password-test-2027"}).encode(),
+        )
+        self.assertEqual((vet_login["status"], farmer_login["status"]), (200, 200))
+        vet_token = vet_login["value"]["access_token"]
+        farmer_token = farmer_login["value"]["access_token"]
+        missing_auth = self.call_handler_method(
+            "_contribution_api", "/api/v1/contributions/cases", command="POST",
+            headers={"Content-Type": "application/json"}, body=b"{}",
+        )
+        self.assertEqual(missing_auth["status"], 401)
+
+        client_case_id = "journey-case-1"
+        accepted_case = self.call_handler_method(
+            "_contribution_api", "/api/v1/contributions/cases", command="POST", token=farmer_token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"client_case_id": client_case_id,
+                             "metadata": {"bird_type": "PLACEHOLDER broiler", "symptoms": "PLACEHOLDER farmer report"},
+                             "case_processing_consent": True, "policy_version": "v1"}).encode(),
+        )
+        self.assertEqual(accepted_case["status"], 200)
+        case_id = accepted_case["value"]["case_id"]
+        photo = SAMPLE_JPEG
+        accepted_photo = self.call_handler_method(
+            "_contribution_api", f"/api/v1/contributions/cases/{case_id}/photos/photo-1", command="POST",
+            token=farmer_token, body=photo,
+            headers={"Content-Type": "application/octet-stream", "X-Photo-SHA256": hashlib.sha256(photo).hexdigest(),
+                     "X-Photo-Metadata": json.dumps({"species": "chicken", "provenance": "PLACEHOLDER farm case"}),
+                     "X-Photo-Upload-Consent": "true", "X-AI-Training-Consent": "false",
+                     "X-Consent-Policy-Version": "v1"},
+        )
+        self.assertEqual(accepted_photo["status"], 200)
+        photo_id = accepted_photo["value"]["photo_id"]
+        assignment_id = assign_contribution_case_for_review(self.database, admin_token, case_id, vet_id)
+
+        admin_page = self.call_handler_method(
+            "_administrator_api", "/api/v1/admin/review-cases?q=farmer&assignment=assigned&page=1&page_size=10",
+            command="GET", token=admin_token,
+        )
+        self.assertEqual(admin_page["status"], 200)
+        self.assertEqual(admin_page["value"]["total"], 1)
+        self.assertEqual(admin_page["value"]["cases"][0]["case_ref"], case_id)
+        vet_cases = self.call_handler_method(
+            "_reviewer_api", "/api/v1/reviewer/cases", command="GET", token=vet_token,
+        )
+        self.assertEqual(vet_cases["status"], 200)
+        self.assertEqual(vet_cases["value"]["cases"][0]["case_ref"], case_id)
+        shared_photos = self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/photos", command="GET", token=vet_token,
+        )
+        self.assertEqual(shared_photos["value"]["photos"][0]["photo_id"], photo_id)
+        review = self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/reviews", command="POST", token=vet_token,
+            headers={"Content-Type": "application/json"},
+            body=json.dumps({"decision": "inconclusive", "label_type": "unknown_or_inconclusive",
+                             "visible_findings": "PLACEHOLDER visible observation",
+                             "uncertainty": "Insufficient evidence for a specific conclusion."}).encode(),
+        )
+        self.assertEqual(review["status"], 201)
+        history = self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/reviews", command="GET", token=vet_token,
+        )
+        self.assertEqual(history["value"]["reviews"][0]["review_id"], review["value"]["review_id"])
+
+        self.assertEqual(self.call_handler_method(
+            "_administrator_api", "/api/v1/admin/review-cases?page=1", command="GET", token=vet_token,
+        )["status"], 403)
+        self.assertEqual(self.call_handler_method(
+            "_reviewer_api", "/api/v1/reviewer/cases", command="GET", token=farmer_token,
+        )["status"], 403)
+        photo_read = self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/photos/{photo_id}",
+            command="GET", token=vet_token,
+        )
+        self.assertEqual((photo_read["status"], photo_read["raw"]), (200, photo))
+
+        revoke_contribution_case_assignment(self.database, admin_token, assignment_id)
+        self.assertEqual(self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/reviews", command="GET", token=vet_token,
+        )["status"], 403)
+        assign_contribution_case_for_review(self.database, admin_token, case_id, vet_id)
+
+        withdrawal = self.call_handler_method(
+            "_contribution_api", f"/api/v1/contributions/photos/{photo_id}/consent/withdraw", command="POST",
+            token=farmer_token, headers={"Content-Type": "application/json"},
+            body=json.dumps({"purpose": "photo_upload", "policy_version": "v2"}).encode(),
+        )
+        self.assertEqual(withdrawal["status"], 200)
+        after_photo_withdrawal = self.call_handler_method(
+            "_reviewer_api", f"/api/v1/reviewer/contributions/{case_id}/photos", command="GET", token=vet_token,
+        )
+        self.assertEqual(after_photo_withdrawal["value"]["photos"], [])
+        case_withdrawal = self.call_handler_method(
+            "_contribution_api", f"/api/v1/contributions/cases/{case_id}/consent/withdraw", command="POST",
+            token=farmer_token, headers={"Content-Type": "application/json"},
+            body=json.dumps({"purpose": "case_processing", "policy_version": "v2"}).encode(),
+        )
+        self.assertEqual(case_withdrawal["status"], 200)
+        self.assertEqual(self.call_handler_method(
+            "_reviewer_api", "/api/v1/reviewer/cases", command="GET", token=vet_token,
+        )["value"]["cases"], [])
+        self.assertNotEqual(farmer_id, vet_id)
 
     def test_sync_api_acknowledges_duplicate_and_rejects_changed_payload(self) -> None:
         upload_directory = Path(self.temp_dir.name) / "uploads"

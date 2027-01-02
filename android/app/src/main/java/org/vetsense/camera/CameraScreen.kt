@@ -68,6 +68,7 @@ import androidx.room.Room
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.vetsense.camera.quality.FrameAssessment
 import org.vetsense.camera.quality.LightingState
@@ -85,7 +86,7 @@ import java.util.concurrent.Executors
 private data class PendingPhoto(val photo: CasePhoto, val file: File)
 
 @Composable
-fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
+fun CameraScreen(caseId: String, onBack: () -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -98,6 +99,7 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
     }
     val store = remember { PrivatePhotoStore(context.applicationContext) }
     val photos by database.casePhotoDao().observeForCase(caseId).collectAsState(initial = emptyList())
+    val caseConsentHistory by database.casePhotoDao().observeConsentHistory(caseId).collectAsState(initial = emptyList())
     val localCase by database.localCaseDao().observe(caseId).collectAsState(initial = null)
     var symptomsDraft by remember(caseId) { mutableStateOf("") }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
@@ -150,6 +152,18 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
     LaunchedEffect(caseId) {
         val now = System.currentTimeMillis()
         database.localCaseDao().insertIfMissing(LocalCase(caseId, createdAtMillis = now, updatedAtMillis = now))
+        // Captures interrupted before Room acceptance are not visible in the case list. Keep a
+        // 24-hour recovery window, then remove only old files with no Room record.
+        withContext(Dispatchers.IO) {
+            store.cleanupOrphanedFiles(
+                database.casePhotoDao().allLocalFileReferences().toSet(),
+                System.currentTimeMillis() - 24L * 60L * 60L * 1000L,
+            )
+        }
+        val savedChoices = database.casePhotoDao().observeConsentHistory(caseId).first()
+        consentToCaseProcessing = latestCaseConsent(savedChoices, ConsentPurpose.CASE_PROCESSING)
+        consentToPhotoUpload = latestCaseConsent(savedChoices, ConsentPurpose.PHOTO_UPLOAD)
+        consentToTraining = latestCaseConsent(savedChoices, ConsentPurpose.FUTURE_AI_TRAINING)
     }
 
     LaunchedEffect(localCase?.caseId) {
@@ -173,6 +187,7 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Text("Take a clear poultry photo", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        OutlinedButton(onClick = onBack) { Text("My saved cases") }
         OutlinedTextField(
             value = symptomsDraft,
             onValueChange = { updated -> symptomsDraft = updated },
@@ -285,8 +300,9 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
                         scope.launch {
                             try {
                                 val acceptedAt = System.currentTimeMillis()
+                                // Snapshot the case-level photo permissions onto this photo so a
+                                // future server can evaluate the exact choice in force at capture.
                                 val records = buildList {
-                                    add(PhotoConsentRecord(UUID.randomUUID().toString(), "CASE", caseId, ConsentPurpose.CASE_PROCESSING, consentToCaseProcessing, "camera-consent-prototype-v1", acceptedAt))
                                     add(PhotoConsentRecord(UUID.randomUUID().toString(), "PHOTO", pending.photo.photoId, ConsentPurpose.PHOTO_UPLOAD, consentToPhotoUpload, "camera-consent-prototype-v1", acceptedAt))
                                     add(PhotoConsentRecord(UUID.randomUUID().toString(), "PHOTO", pending.photo.photoId, ConsentPurpose.FUTURE_AI_TRAINING, consentToTraining, "camera-consent-prototype-v1", acceptedAt))
                                 }
@@ -380,6 +396,8 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
                         Column(Modifier.width(112.dp).padding(5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             PhotoThumbnail(photo, store)
                             Text("${photo.width} × ${photo.height}", style = MaterialTheme.typography.labelSmall)
+                            Text(photo.syncState.displayText(), style = MaterialTheme.typography.labelSmall)
+                            Text("Review: ${photo.reviewStatus.name.lowercase().replace('_', ' ')}", style = MaterialTheme.typography.labelSmall)
                             Row {
                                 TextButton(onClick = { photoForWithdrawal = photo }) { Text("Withdraw", style = MaterialTheme.typography.labelSmall) }
                                 TextButton(onClick = { photoToDelete = photo }) { Text("Remove", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
@@ -394,8 +412,8 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
         Button(
             modifier = Modifier.fillMaxWidth().height(50.dp),
             enabled = photos.isNotEmpty() && pendingPhoto == null,
-            onClick = { onContinue(photos.size) },
-        ) { Text("Continue with ${photos.size} photo${if (photos.size == 1) "" else "s"}") }
+            onClick = { storageMessage = "${photos.size} photo${if (photos.size == 1) "" else "s"} saved on this phone. None has been uploaded." },
+        ) { Text("Saved contribution status") }
     }
 
     if (photoToDelete != null) {
@@ -433,7 +451,12 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
                         val now = System.currentTimeMillis()
                         database.casePhotoDao().insertConsentRecords(
                             listOf(
+                                // Case-level denials stop these permissions being inherited by
+                                // any later photos in this case. Photo-level denials document
+                                // the explicit withdrawal for the selected image.
                                 PhotoConsentRecord(UUID.randomUUID().toString(), "CASE", caseId, ConsentPurpose.CASE_PROCESSING, false, "camera-consent-prototype-v1", now, now),
+                                PhotoConsentRecord(UUID.randomUUID().toString(), "CASE", caseId, ConsentPurpose.PHOTO_UPLOAD, false, "camera-consent-prototype-v1", now, now),
+                                PhotoConsentRecord(UUID.randomUUID().toString(), "CASE", caseId, ConsentPurpose.FUTURE_AI_TRAINING, false, "camera-consent-prototype-v1", now, now),
                                 PhotoConsentRecord(UUID.randomUUID().toString(), "PHOTO", photo.photoId, ConsentPurpose.PHOTO_UPLOAD, false, "camera-consent-prototype-v1", now, now),
                                 PhotoConsentRecord(UUID.randomUUID().toString(), "PHOTO", photo.photoId, ConsentPurpose.FUTURE_AI_TRAINING, false, "camera-consent-prototype-v1", now, now),
                             ),
@@ -452,18 +475,53 @@ fun CameraScreen(caseId: String, onContinue: (Int) -> Unit) {
 
     if (showConsentDialog) {
         AlertDialog(
-            onDismissRequest = { showConsentDialog = false },
+            onDismissRequest = {
+                // Back/outside-tap cancels edits; only Save choices writes consent records.
+                consentToCaseProcessing = latestCaseConsent(caseConsentHistory, ConsentPurpose.CASE_PROCESSING)
+                consentToPhotoUpload = latestCaseConsent(caseConsentHistory, ConsentPurpose.PHOTO_UPLOAD)
+                consentToTraining = latestCaseConsent(caseConsentHistory, ConsentPurpose.FUTURE_AI_TRAINING)
+                showConsentDialog = false
+            },
             title = { Text("Choose photo permissions") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Each choice is separate. You can save a photo with all choices off.")
-                    ConsentChoice("Allow case processing if analysis becomes available", consentToCaseProcessing) { consentToCaseProcessing = it }
-                    ConsentChoice("Allow photos to be uploaded for this case", consentToPhotoUpload) { consentToPhotoUpload = it }
-                    ConsentChoice("Allow consideration for future AI training", consentToTraining) { consentToTraining = it }
-                    Text("No upload or AI training occurs in this prototype. A saved photo has a separate Withdraw action.")
+                    Text("Each choice is separate. AI training is optional; leaving it off will not stop you saving a case or photos.")
+                    ConsentChoice("Use this case information and photos for VetSense analysis, if available", consentToCaseProcessing) { consentToCaseProcessing = it }
+                    ConsentChoice("Upload these photos and share them with a veterinarian for review", consentToPhotoUpload) { consentToPhotoUpload = it }
+                    ConsentChoice("Use these photos and case details for future AI model training", consentToTraining) { consentToTraining = it }
+                    Text("Choices are saved on this phone. Each photo stores a snapshot of upload and training choices. No upload or AI training occurs in this prototype.")
                 }
             },
-            confirmButton = { TextButton(onClick = { showConsentDialog = false }) { Text("Done") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    scope.launch {
+                        try {
+                            val now = System.currentTimeMillis()
+                            val previous = caseConsentHistory
+                                .filter { it.subjectType == "CASE" }
+                                .groupBy { it.purpose }
+                                .mapValues { (_, records) -> records.maxByOrNull { it.recordedAtMillis } }
+                            val choices = listOf(
+                                ConsentPurpose.CASE_PROCESSING to consentToCaseProcessing,
+                                ConsentPurpose.PHOTO_UPLOAD to consentToPhotoUpload,
+                                ConsentPurpose.FUTURE_AI_TRAINING to consentToTraining,
+                            )
+                            database.casePhotoDao().insertConsentRecords(choices.map { (purpose, granted) ->
+                                val wasGranted = previous[purpose]?.granted == true
+                                PhotoConsentRecord(
+                                    UUID.randomUUID().toString(), "CASE", caseId, purpose, granted,
+                                    "camera-consent-prototype-v1", now,
+                                    if (wasGranted && !granted) now else null,
+                                )
+                            })
+                            showConsentDialog = false
+                            storageMessage = "Your separate permissions have been saved on this phone. No data was uploaded."
+                        } catch (_: Exception) {
+                            storageMessage = "Could not save these permissions. Please try again."
+                        }
+                    }
+                }) { Text("Save choices") }
+            },
         )
     }
 }
@@ -505,4 +563,20 @@ private fun LightingState.label(): String = when (this) {
     LightingState.TOO_DARK -> "Too dark"
     LightingState.ACCEPTABLE -> "Looks okay"
     LightingState.TOO_BRIGHT -> "Too bright"
+}
+
+private fun latestCaseConsent(records: List<PhotoConsentRecord>, purpose: ConsentPurpose): Boolean =
+    records.asSequence()
+        .filter { it.subjectType == "CASE" && it.purpose == purpose }
+        .maxByOrNull { it.recordedAtMillis }
+        ?.granted
+        ?: false
+
+private fun org.vetsense.camera.storage.PhotoSyncState.displayText(): String = when (this) {
+    org.vetsense.camera.storage.PhotoSyncState.LOCAL_ONLY -> "On this phone · Not uploaded"
+    org.vetsense.camera.storage.PhotoSyncState.PENDING -> "Waiting to sync"
+    org.vetsense.camera.storage.PhotoSyncState.SYNCING -> "Sync in progress"
+    org.vetsense.camera.storage.PhotoSyncState.SYNCED -> "Server acknowledged"
+    org.vetsense.camera.storage.PhotoSyncState.FAILED -> "Sync failed · Saved here"
+    org.vetsense.camera.storage.PhotoSyncState.CONFLICT -> "Sync conflict · Saved here"
 }

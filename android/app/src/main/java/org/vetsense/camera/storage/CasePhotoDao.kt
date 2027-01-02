@@ -12,6 +12,9 @@ interface CasePhotoDao {
     @Query("SELECT * FROM case_photos WHERE caseId = :caseId ORDER BY capturedAtMillis ASC")
     fun observeForCase(caseId: String): Flow<List<CasePhoto>>
 
+    @Query("SELECT localFileReference FROM case_photos")
+    suspend fun allLocalFileReferences(): List<String>
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(photo: CasePhoto)
 

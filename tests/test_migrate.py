@@ -48,6 +48,12 @@ class MigrationAndRecoveryTests(unittest.TestCase):
             after_observation_fields = {row[1] for row in connection.execute("PRAGMA table_info(image_observations)")}
             indexes = {row[1] for row in connection.execute("PRAGMA index_list(reviews)")}
             observation_indexes = {row[1] for row in connection.execute("PRAGMA index_list(image_observations)")}
+            contribution_review_tables = {
+                row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+                    "('contribution_review_assignments','contribution_case_reviews')"
+                )
+            }
             source_count = connection.execute("SELECT count(*) FROM sources").fetchone()[0]
             content = connection.execute(
                 "SELECT title, status FROM content_items WHERE content_code='PLACEHOLDER-MIGRATION'"
@@ -61,6 +67,7 @@ class MigrationAndRecoveryTests(unittest.TestCase):
         self.assertIn("sync_payload_sha256", after_observation_fields)
         self.assertIn("idx_observation_client_case_id", observation_indexes)
         self.assertIn("idx_reviews_content_version_decision", indexes)
+        self.assertEqual(contribution_review_tables, {"contribution_review_assignments", "contribution_case_reviews"})
         self.assertEqual(source_count, 1)
         self.assertEqual(content, ("PLACEHOLDER migration item", "draft"))
         check_database_integrity(self.database)

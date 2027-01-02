@@ -39,9 +39,32 @@ class PrivatePhotoStore(context: Context) {
             ExifInterface.TAG_GPS_LONGITUDE_REF,
             ExifInterface.TAG_GPS_ALTITUDE,
             ExifInterface.TAG_GPS_ALTITUDE_REF,
+            ExifInterface.TAG_GPS_AREA_INFORMATION,
             ExifInterface.TAG_GPS_TIMESTAMP,
             ExifInterface.TAG_GPS_DATESTAMP,
             ExifInterface.TAG_GPS_PROCESSING_METHOD,
+            ExifInterface.TAG_GPS_DEST_BEARING,
+            ExifInterface.TAG_GPS_DEST_BEARING_REF,
+            ExifInterface.TAG_GPS_DEST_DISTANCE,
+            ExifInterface.TAG_GPS_DEST_DISTANCE_REF,
+            ExifInterface.TAG_GPS_DEST_LATITUDE,
+            ExifInterface.TAG_GPS_DEST_LATITUDE_REF,
+            ExifInterface.TAG_GPS_DEST_LONGITUDE,
+            ExifInterface.TAG_GPS_DEST_LONGITUDE_REF,
+            ExifInterface.TAG_GPS_DIFFERENTIAL,
+            ExifInterface.TAG_GPS_DOP,
+            ExifInterface.TAG_GPS_IMG_DIRECTION,
+            ExifInterface.TAG_GPS_IMG_DIRECTION_REF,
+            ExifInterface.TAG_GPS_MAP_DATUM,
+            ExifInterface.TAG_GPS_MEASURE_MODE,
+            ExifInterface.TAG_GPS_SATELLITES,
+            ExifInterface.TAG_GPS_SPEED,
+            ExifInterface.TAG_GPS_SPEED_REF,
+            ExifInterface.TAG_GPS_STATUS,
+            ExifInterface.TAG_GPS_TRACK,
+            ExifInterface.TAG_GPS_TRACK_REF,
+            ExifInterface.TAG_GPS_VERSION_ID,
+            "GPSHPositioningError",
             ExifInterface.TAG_MAKE,
             ExifInterface.TAG_MODEL,
             ExifInterface.TAG_SOFTWARE,
@@ -101,6 +124,27 @@ class PrivatePhotoStore(context: Context) {
         }
         return if (orientation == ExifInterface.ORIENTATION_NORMAL || orientation == ExifInterface.ORIENTATION_UNDEFINED) bitmap
         else android.graphics.Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true).also { if (it !== bitmap) bitmap.recycle() }
+    }
+
+    /**
+     * Removes abandoned captures only after a safety window. A capture is first written to a
+     * private file and is added to Room only after the farmer accepts it; a process death between
+     * those steps can otherwise leave an unreferenced file behind.
+     */
+    fun cleanupOrphanedFiles(knownReferences: Set<String>, olderThanMillis: Long): Int {
+        if (!root.isDirectory) return 0
+        var removed = 0
+        root.walkTopDown().filter { it.isFile }.forEach { file ->
+            // Use the same filesDir-relative form persisted by CameraScreen.
+            val persistedReference = file.relativeTo(root.parentFile ?: root).path
+            if (persistedReference !in knownReferences && file.lastModified() < olderThanMillis) {
+                if (file.delete()) removed++
+            }
+        }
+        root.walkBottomUp().filter { it.isDirectory && it != root }.forEach { directory ->
+            if (directory.list()?.isEmpty() == true) directory.delete()
+        }
+        return removed
     }
 
     fun delete(file: File): Boolean = !file.exists() || file.delete()

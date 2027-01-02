@@ -101,6 +101,376 @@ CREATE TABLE IF NOT EXISTS image_observations (
     deleted_at TEXT
 );
 
+-- Reviewer accounts are provisioned by an administrator. Password material is
+-- stored only as a salted scrypt hash; bearer tokens are stored only as hashes.
+CREATE TABLE IF NOT EXISTS user_accounts (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    role TEXT NOT NULL CHECK(role IN ('farmer','veterinarian','administrator','dataset_reviewer')),
+    password_salt TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0,1)),
+    failed_login_count INTEGER NOT NULL DEFAULT 0 CHECK(failed_login_count >= 0),
+    locked_until_epoch INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    session_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    token_sha256 TEXT NOT NULL UNIQUE,
+    created_at_epoch INTEGER NOT NULL,
+    expires_at_epoch INTEGER NOT NULL,
+    revoked_at_epoch INTEGER,
+    FOREIGN KEY (user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS review_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    observation_id INTEGER NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    assigned_by_user_id TEXT NOT NULL,
+    assigned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    revoked_at TEXT,
+    FOREIGN KEY (observation_id) REFERENCES image_observations(observation_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (assigned_by_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_review_assignments_observation_active
+    ON review_assignments(observation_id, revoked_at, reviewer_user_id);
+CREATE TRIGGER IF NOT EXISTS trg_review_assignment_update_guard
+BEFORE UPDATE ON review_assignments
+WHEN OLD.assignment_id IS NOT NEW.assignment_id
+  OR OLD.observation_id IS NOT NEW.observation_id
+  OR OLD.reviewer_user_id IS NOT NEW.reviewer_user_id
+  OR OLD.assigned_by_user_id IS NOT NEW.assigned_by_user_id
+  OR OLD.assigned_at IS NOT NEW.assigned_at
+  OR OLD.revoked_at IS NOT NULL
+  OR NEW.revoked_at IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'review assignment identity is immutable; revoke once and create a new assignment');
+END;
+
+CREATE TABLE IF NOT EXISTS veterinary_case_reviews (
+    review_id TEXT PRIMARY KEY,
+    observation_id INTEGER NOT NULL,
+    assignment_id TEXT NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('veterinarian_confirmed','corrected','inconclusive','rejected')),
+    label_type TEXT NOT NULL CHECK(label_type IN ('healthy_animal','veterinarian_confirmed','corrected','unknown_or_inconclusive','rejected')),
+    label_code TEXT,
+    visible_findings TEXT NOT NULL,
+    uncertainty TEXT NOT NULL,
+    review_notes TEXT,
+    supersedes_review_id TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (observation_id) REFERENCES image_observations(observation_id) ON DELETE RESTRICT,
+    FOREIGN KEY (assignment_id) REFERENCES review_assignments(assignment_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (supersedes_review_id) REFERENCES veterinary_case_reviews(review_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_veterinary_case_reviews_observation_time
+    ON veterinary_case_reviews(observation_id, created_at, review_id);
+
+CREATE TABLE IF NOT EXISTS security_audit_events (
+    event_id TEXT PRIMARY KEY,
+    actor_user_id TEXT,
+    event_type TEXT NOT NULL,
+    subject_type TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    details_json TEXT,
+    FOREIGN KEY (actor_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_security_audit_subject_time
+    ON security_audit_events(subject_type, subject_id, occurred_at);
+
+CREATE TRIGGER IF NOT EXISTS trg_veterinary_case_review_no_update
+BEFORE UPDATE ON veterinary_case_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'veterinary case reviews are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_veterinary_case_review_no_delete
+BEFORE DELETE ON veterinary_case_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'veterinary case reviews are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_security_audit_no_update
+BEFORE UPDATE ON security_audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'security audit events are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_security_audit_no_delete
+BEFORE DELETE ON security_audit_events
+BEGIN
+    SELECT RAISE(ABORT, 'security audit events are append-only');
+END;
+
+-- Image-dataset registry is intentionally separate from veterinary knowledge sources.
+CREATE TABLE IF NOT EXISTS image_dataset_sources (
+    dataset_id TEXT PRIMARY KEY,
+    dataset_name TEXT NOT NULL,
+    original_source_url TEXT,
+    owner_or_contributor TEXT,
+    licence TEXT,
+    rights_terms_url TEXT,
+    data_use_eligibility_class TEXT NOT NULL DEFAULT 'E' CHECK(data_use_eligibility_class IN ('A','B','C','D','E')),
+    access_permission_status TEXT NOT NULL DEFAULT 'unclear',
+    internal_research_status TEXT NOT NULL DEFAULT 'unclear',
+    ml_training_status TEXT NOT NULL DEFAULT 'unclear',
+    validation_testing_status TEXT NOT NULL DEFAULT 'unclear',
+    commercial_model_use_status TEXT NOT NULL DEFAULT 'unclear',
+    original_material_redistribution_status TEXT NOT NULL DEFAULT 'unclear',
+    trained_weights_distribution_status TEXT NOT NULL DEFAULT 'unclear',
+    legal_review_required INTEGER NOT NULL DEFAULT 1 CHECK(legal_review_required IN (0,1)),
+    rights_review_status TEXT NOT NULL DEFAULT 'unreviewed' CHECK(rights_review_status IN ('unreviewed','under_review','cleared','blocked')),
+    rights_conditions_satisfied INTEGER NOT NULL DEFAULT 0 CHECK(rights_conditions_satisfied IN (0,1)),
+    species TEXT,
+    breed TEXT,
+    disease_or_visual_category TEXT,
+    image_modality TEXT,
+    reported_image_count INTEGER,
+    labels_summary TEXT,
+    label_verification_status TEXT,
+    collection_date TEXT,
+    collection_location TEXT,
+    location_use_status TEXT NOT NULL DEFAULT 'unreviewed',
+    source_version TEXT,
+    last_reviewed_at TEXT,
+    restrictions TEXT,
+    notes TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS image_dataset_source_reviews (
+    source_review_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('under_review','cleared','blocked')),
+    rights_evidence_reference TEXT,
+    conditions_and_notes TEXT NOT NULL,
+    occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (dataset_id) REFERENCES image_dataset_sources(dataset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_image_dataset_source_reviews_dataset_time
+    ON image_dataset_source_reviews(dataset_id, occurred_at, source_review_id);
+
+CREATE TABLE IF NOT EXISTS dataset_assets (
+    asset_id TEXT PRIMARY KEY,
+    dataset_id TEXT NOT NULL,
+    origin_kind TEXT NOT NULL CHECK(origin_kind IN ('external_dataset','farmer_contribution','controlled_research')),
+    contributor_user_id TEXT,
+    private_relative_path TEXT,
+    sha256 TEXT,
+    species TEXT,
+    breed TEXT,
+    age_months INTEGER,
+    disease_or_visual_category TEXT,
+    source_label TEXT,
+    label_type TEXT NOT NULL DEFAULT 'unverified' CHECK(label_type IN ('healthy_animal','veterinarian_confirmed','corrected','source_label_only','unknown_or_inconclusive','unverified')),
+    label_verification_status TEXT NOT NULL DEFAULT 'unverified' CHECK(label_verification_status IN ('unverified','under_review','veterinarian_verified','rejected','inconclusive')),
+    reviewer_user_id TEXT,
+    veterinary_review_reference TEXT,
+    label_verified_at TEXT,
+    image_modality TEXT,
+    quality_status TEXT NOT NULL DEFAULT 'unreviewed' CHECK(quality_status IN ('unreviewed','acceptable','retake_recommended','rejected')),
+    group_id TEXT,
+    provenance TEXT,
+    collected_at TEXT,
+    geographic_origin TEXT,
+    location_use_status TEXT NOT NULL DEFAULT 'unreviewed',
+    restrictions TEXT,
+    registered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (dataset_id) REFERENCES image_dataset_sources(dataset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (contributor_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    UNIQUE(dataset_id, private_relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_dataset_assets_source_label
+    ON dataset_assets(dataset_id, label_type, label_verification_status);
+
+CREATE TABLE IF NOT EXISTS dataset_asset_reviews (
+    asset_review_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('verified','corrected','inconclusive','rejected')),
+    label_type TEXT NOT NULL CHECK(label_type IN ('healthy_animal','veterinarian_confirmed','corrected','unknown_or_inconclusive')),
+    label_code TEXT,
+    visible_findings TEXT NOT NULL,
+    uncertainty TEXT NOT NULL,
+    quality_status TEXT NOT NULL CHECK(quality_status IN ('acceptable','retake_recommended','rejected')),
+    review_reference TEXT NOT NULL,
+    occurred_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (asset_id) REFERENCES dataset_assets(asset_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_dataset_asset_reviews_asset_time
+    ON dataset_asset_reviews(asset_id, occurred_at, asset_review_id);
+CREATE TRIGGER IF NOT EXISTS trg_dataset_asset_review_no_update
+BEFORE UPDATE ON dataset_asset_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'dataset asset reviews are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dataset_asset_review_no_delete
+BEFORE DELETE ON dataset_asset_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'dataset asset reviews are append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS dataset_asset_consent_events (
+    consent_event_id TEXT PRIMARY KEY,
+    asset_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('case_processing','photo_upload','future_ai_training')),
+    granted INTEGER NOT NULL CHECK(granted IN (0,1)),
+    policy_version TEXT NOT NULL,
+    recorded_at_epoch INTEGER NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    withdrawn_at TEXT,
+    FOREIGN KEY (asset_id) REFERENCES dataset_assets(asset_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_dataset_asset_consent_asset_purpose_time
+    ON dataset_asset_consent_events(asset_id, purpose, recorded_at, consent_event_id);
+CREATE TRIGGER IF NOT EXISTS trg_dataset_asset_consent_no_update
+BEFORE UPDATE ON dataset_asset_consent_events
+BEGIN
+    SELECT RAISE(ABORT, 'dataset consent events are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dataset_asset_consent_no_delete
+BEFORE DELETE ON dataset_asset_consent_events
+BEGIN
+    SELECT RAISE(ABORT, 'dataset consent events are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dataset_source_review_no_update
+BEFORE UPDATE ON image_dataset_source_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'dataset rights reviews are append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_dataset_source_review_no_delete
+BEFORE DELETE ON image_dataset_source_reviews
+BEGIN
+    SELECT RAISE(ABORT, 'dataset rights reviews are append-only');
+END;
+
+-- Authenticated contribution sync is independent from the legacy browser form.
+CREATE TABLE IF NOT EXISTS contribution_cases (
+    case_id TEXT PRIMARY KEY,
+    farmer_user_id TEXT NOT NULL,
+    client_case_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    case_metadata_json TEXT NOT NULL,
+    created_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (farmer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    UNIQUE(farmer_user_id, client_case_id)
+);
+CREATE TABLE IF NOT EXISTS contribution_case_consent_events (
+    consent_event_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose='case_processing'),
+    granted INTEGER NOT NULL CHECK(granted IN (0,1)),
+    policy_version TEXT NOT NULL,
+    recorded_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (case_id) REFERENCES contribution_cases(case_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_contribution_case_consent_latest
+    ON contribution_case_consent_events(case_id,purpose,recorded_at_epoch,consent_event_id);
+
+CREATE TABLE IF NOT EXISTS contribution_photos (
+    photo_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    farmer_user_id TEXT NOT NULL,
+    client_photo_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    private_relative_path TEXT NOT NULL,
+    photo_metadata_json TEXT NOT NULL,
+    received_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (case_id) REFERENCES contribution_cases(case_id) ON DELETE RESTRICT,
+    FOREIGN KEY (farmer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    UNIQUE(case_id,client_photo_id),
+    UNIQUE(private_relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_contribution_photos_case ON contribution_photos(case_id,received_at_epoch);
+CREATE TABLE IF NOT EXISTS contribution_photo_consent_events (
+    consent_event_id TEXT PRIMARY KEY,
+    photo_id TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK(purpose IN ('photo_upload','future_ai_training')),
+    granted INTEGER NOT NULL CHECK(granted IN (0,1)),
+    policy_version TEXT NOT NULL,
+    recorded_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (photo_id) REFERENCES contribution_photos(photo_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_contribution_photo_consent_latest
+    ON contribution_photo_consent_events(photo_id,purpose,recorded_at_epoch,consent_event_id);
+
+-- Reviewer assignments and findings for UUID-based offline contribution cases.
+-- Kept separate from legacy integer image_observations review tables.
+CREATE TABLE IF NOT EXISTS contribution_review_assignments (
+    assignment_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    assigned_by_user_id TEXT NOT NULL,
+    assigned_at_epoch INTEGER NOT NULL,
+    revoked_at_epoch INTEGER,
+    FOREIGN KEY (case_id) REFERENCES contribution_cases(case_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (assigned_by_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_contribution_review_assignments_active
+    ON contribution_review_assignments(case_id, reviewer_user_id, revoked_at_epoch);
+CREATE TRIGGER IF NOT EXISTS trg_contribution_review_assignment_update_guard
+BEFORE UPDATE ON contribution_review_assignments
+WHEN OLD.assignment_id IS NOT NEW.assignment_id
+  OR OLD.case_id IS NOT NEW.case_id
+  OR OLD.reviewer_user_id IS NOT NEW.reviewer_user_id
+  OR OLD.assigned_by_user_id IS NOT NEW.assigned_by_user_id
+  OR OLD.assigned_at_epoch IS NOT NEW.assigned_at_epoch
+  OR OLD.revoked_at_epoch IS NOT NULL
+  OR NEW.revoked_at_epoch IS NULL
+BEGIN
+    SELECT RAISE(ABORT, 'contribution review assignment identity is immutable; revoke once and create a new assignment');
+END;
+
+CREATE TABLE IF NOT EXISTS contribution_case_reviews (
+    review_id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    reviewer_user_id TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('veterinarian_confirmed','corrected','inconclusive','rejected')),
+    label_type TEXT NOT NULL CHECK(label_type IN ('healthy_animal','veterinarian_confirmed','corrected','unknown_or_inconclusive','rejected')),
+    label_code TEXT,
+    visible_findings TEXT NOT NULL,
+    uncertainty TEXT NOT NULL,
+    review_notes TEXT,
+    supersedes_review_id TEXT,
+    created_at_epoch INTEGER NOT NULL,
+    FOREIGN KEY (case_id) REFERENCES contribution_cases(case_id) ON DELETE RESTRICT,
+    FOREIGN KEY (assignment_id) REFERENCES contribution_review_assignments(assignment_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_user_id) REFERENCES user_accounts(user_id) ON DELETE RESTRICT,
+    FOREIGN KEY (supersedes_review_id) REFERENCES contribution_case_reviews(review_id) ON DELETE RESTRICT
+);
+CREATE INDEX IF NOT EXISTS idx_contribution_case_reviews_time
+    ON contribution_case_reviews(case_id, created_at_epoch, review_id);
+CREATE TRIGGER IF NOT EXISTS trg_contribution_case_review_no_update
+BEFORE UPDATE ON contribution_case_reviews
+BEGIN SELECT RAISE(ABORT, 'contribution case reviews are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_contribution_case_review_no_delete
+BEFORE DELETE ON contribution_case_reviews
+BEGIN SELECT RAISE(ABORT, 'contribution case reviews are append-only'); END;
+
+CREATE TRIGGER IF NOT EXISTS trg_contribution_case_consent_no_update
+BEFORE UPDATE ON contribution_case_consent_events
+BEGIN SELECT RAISE(ABORT, 'contribution consent events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_contribution_case_consent_no_delete
+BEFORE DELETE ON contribution_case_consent_events
+BEGIN SELECT RAISE(ABORT, 'contribution consent events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_contribution_photo_consent_no_update
+BEFORE UPDATE ON contribution_photo_consent_events
+BEGIN SELECT RAISE(ABORT, 'contribution consent events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS trg_contribution_photo_consent_no_delete
+BEFORE DELETE ON contribution_photo_consent_events
+BEGIN SELECT RAISE(ABORT, 'contribution consent events are append-only'); END;
+
 CREATE TABLE IF NOT EXISTS image_observation_content (
     observation_id INTEGER NOT NULL,
     content_id INTEGER NOT NULL,
